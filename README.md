@@ -29,7 +29,8 @@ Most tools do 1 and 2 on the day you set them up, then quietly decay. Point 3 is
 | The key | Random, never stored whole. Split into *n* shares; any *k* rebuild it. | Nobody |
 | A holder's page | One offline HTML file (plus a printable backup) for check-ins and for recovery | Each holder |
 | A kit | Your files, locked. Useless without *k* shares, so safe to store anywhere: cloud, USB, or a copy with each holder | Anywhere |
-| The ledger | Who holds what, check-in history and the public lock key. Needed for check-ins, locking and resharing, **not** for recovery. | You |
+| The ledger | Who holds what, check-in history and the public lock key. Needed for check-ins, locking and resharing, **not** for recovery. Stored **encrypted**. | You |
+| The ledger key | A small key file that opens the ledger. Keep it apart from the ledger. If either is lost, *k* shares rebuild the ledger. | You, elsewhere (USB stick, password manager) |
 
 **A split's life:**
 
@@ -67,6 +68,7 @@ go generate ./page            # builds the check-in engine for the holder pages
 go build ./cmd/share-checkin
 
 share-checkin split -k 2 -n 3 -out demo
+export SHARE_CHECKIN_KEY=demo/ledger-key.txt     # PowerShell: $env:SHARE_CHECKIN_KEY = "demo\ledger-key.txt"
 share-checkin challenge -ledger demo/ledger.json -holder 2
 share-checkin answer    -share demo/shares/share-2.txt -challenge 999-736-1416
 share-checkin verify    -ledger demo/ledger.json -holder 2 -code 674623
@@ -79,7 +81,11 @@ share-checkin unlock    -kit family.sckit -out restored demo/shares/share-1.txt 
 
 share-checkin reshare   -ledger demo/ledger.json -out demo2 -remove 2 -add "Holder 4" \
                         demo/shares/share-1.txt demo/shares/share-3.txt
+
+share-checkin rebuild-ledger -out demo-rebuilt -kit family.sckit demo2/shares/share-1.txt demo2/shares/share-2.txt
 ```
+
+The ledger is encrypted with the key file `split` creates (`ledger-key.txt`). Commands take it with `-key` or from `SHARE_CHECKIN_KEY`. In real use, move the key file away from the ledger: a USB stick, a password manager or a printout.
 
 (Use the number and code your own run prints.) `split` writes, for each holder, `share-N.html` (their check-in page) and `share-N.txt` (a printable backup). Open `demo/shares/share-2.html` in a browser to see what a holder sees.
 
@@ -143,9 +149,14 @@ Nothing leaves the computer.
   - version numbers on pages;
   - all-or-nothing on failure.
 
+- **Encrypted ledger:**
+  - AES-256-GCM with a key file rather than a password;
+  - clear errors for a missing, wrong or damaged key;
+  - `encrypt-ledger` converts older plain ledgers.
+- **Rebuilding a lost ledger** from *k* shares: every holder's check key, the lock key and the fingerprint are recomputed, so holders' existing pages keep working.
+
 **Next**
 
-- [ ] Encrypting the ledger, and rebuilding a lost ledger from *k* shares
 - [ ] Handing every holder a copy of the kit together with their page
 - [ ] Optional email automation: send challenges and read the replies
 - [ ] Offering the check-in design to ReMemory
@@ -173,6 +184,10 @@ The tests check the code against outside references, not just against itself:
   - status rules and calendar output
   - the full flow end to end
 - **The holder page in a real browser:** a test opens a generated page in headless Chrome (or Edge), types challenges into it and presses the button. The page must show exactly the codes the Go code computes, and must reject mistyped numbers. If no browser is found, the test is skipped.
+- **Encrypted ledger:**
+  - nothing private appears in the file;
+  - a missing, wrong or damaged key and a tampered envelope are each caught.
+- **Rebuilding a lost ledger:** from two shares of a 2-of-4 set, the *other* two holders pass check-ins with their untouched pages, and kits still lock and unlock.
 - **Resharing:**
   - after a reshare, new shares open the kits and old ones don't, old pages fail check-ins and new ones pass;
   - a failed reshare (damaged kit, wrong shares, bad options) leaves every file byte-for-byte unchanged.
@@ -200,7 +215,9 @@ The tests check the code against outside references, not just against itself:
 - **Anyone with the lock key can make a kit,** so unlock treats kit contents as untrusted. Signing kits is a possible later step.
 - **Resharing needs *k* shares,** like unlocking, so it gives nobody new power. Someone with *k* shares *and* write access to your files could reshare to lock you out; an offline backup of your kits covers that. See [the design](docs/DESIGN.md#76-who-can-reshare-and-the-lockout-risk).
 - **The key is always 256 random bits,** never a password. The check keys are safe to store only because of this.
-- **A stolen ledger** reveals who the holders are and lets the thief fake passing check-ins, but not recover any share. Keep it private. Encrypting it is planned.
+- **The ledger is encrypted** with a key file kept elsewhere.
+  - With both the ledger and its key, a thief learns who the holders are and could fake passing check-ins, but still can't recover any share.
+  - Losing either one isn't fatal: *k* shares rebuild the ledger.
 - **The biggest real-world risk is phishing:** a scammer posing as you and sending holders a fake page. The rules built into the messages and share files (only ever read back a code; no links or files; pages handed over in person) are explained in [the design](docs/DESIGN.md#75-phishing-the-main-risk).
 - **Memory:** Go can't reliably wipe secrets from memory, so clearing is best effort.
 

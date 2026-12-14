@@ -69,6 +69,31 @@ func TestAllSubsets(t *testing.T) {
 	}
 }
 
+// Any k shares determine every other share.
+func TestInterpolateRebuildsOtherShares(t *testing.T) {
+	secret := make([]byte, 32)
+	rand.Read(secret)
+	shares, err := Split(secret, 6, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	known := []Share{shares[4], shares[0], shares[2]}
+	for _, want := range shares {
+		got, err := Interpolate(known, want.X)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want.Y) {
+			t.Errorf("share %d not rebuilt", want.X)
+		}
+	}
+	// The hand-worked vector: f(x) = 0x42 + 0x07·x, so f(5) = 0x42 ^ 0x07·5.
+	got, _ := Interpolate([]Share{{1, []byte{0x45}}, {3, []byte{0x4b}}}, 5)
+	if want := 0x42 ^ mul(0x07, 5); got[0] != want {
+		t.Errorf("f(5) = %#02x, want %#02x", got[0], want)
+	}
+}
+
 func TestMaximumShares(t *testing.T) {
 	secret := []byte("the largest set: 255 of 255")
 	shares, err := Split(secret, 255, 255)

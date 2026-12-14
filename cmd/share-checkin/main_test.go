@@ -16,6 +16,7 @@ import (
 
 	"share-checkin/checkin"
 	"share-checkin/ledger"
+	"share-checkin/share"
 )
 
 // cli runs the command line in-process and returns stdout, stderr and the
@@ -34,6 +35,15 @@ func mustCLI(t *testing.T, args ...string) string {
 		t.Fatalf("share-checkin %s: exit %d\n%s", strings.Join(args, " "), code, errOut)
 	}
 	return out
+}
+
+// useKey makes commands find the ledger key of the set in dir, the way a
+// user would by setting SHARE_CHECKIN_KEY.
+func useKey(t *testing.T, dir string) string {
+	t.Helper()
+	p := filepath.Join(dir, "ledger-key.txt")
+	t.Setenv(keyEnv, p)
+	return p
 }
 
 func setClock(t *testing.T, at time.Time) {
@@ -55,6 +65,7 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected split output:\n%s", out)
 	}
 	ledgerPath := filepath.Join(dir, "ledger.json")
+	useKey(t, dir)
 	sharePath := func(i int) string { return filepath.Join(dir, "shares", "share-"+string(rune('0'+i))+".txt") }
 
 	out = mustCLI(t, "status", "-ledger", ledgerPath)
@@ -105,10 +116,11 @@ func TestWrongCodesAreCountedAcrossRuns(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "kit")
 	mustCLI(t, "split", "-out", dir, "-labels", "Holder A,Holder B,Holder C")
 	ledgerPath := filepath.Join(dir, "ledger.json")
+	useKey(t, dir)
 	mustCLI(t, "challenge", "-ledger", ledgerPath, "-holder", "2")
 
 	// Pick a code that is certainly wrong.
-	l, err := ledger.Load(ledgerPath)
+	l, err := loadLedger(ledgerPath, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +162,7 @@ func TestCombineDetectsMismatch(t *testing.T) {
 	if code == 0 || !strings.Contains(errOut, "different set") {
 		t.Fatalf("mixing sets should fail: exit %d, %s", code, errOut)
 	}
-	_, errOut, code = cli(t, "combine", "-ledger", filepath.Join(b, "ledger.json"),
+	_, errOut, code = cli(t, "combine", "-ledger", filepath.Join(b, "ledger.json"), "-key", filepath.Join(b, "ledger-key.txt"),
 		filepath.Join(a, "shares", "share-1.txt"), filepath.Join(a, "shares", "share-2.txt"))
 	if code == 0 || !strings.Contains(errOut, "set") {
 		t.Fatalf("shares from another set should not match the ledger: exit %d, %s", code, errOut)
@@ -223,6 +235,7 @@ func TestLockAndUnlock(t *testing.T) {
 	setClock(t, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
 	dir := filepath.Join(t.TempDir(), "kit")
 	mustCLI(t, "split", "-out", dir)
+	useKey(t, dir)
 	ledgerPath := filepath.Join(dir, "ledger.json")
 	sharesDir := filepath.Join(dir, "shares")
 
@@ -312,6 +325,7 @@ func TestReshare(t *testing.T) {
 	dir := filepath.Join(base, "set")
 	mustCLI(t, "split", "-out", dir, "-labels", "Holder A,Holder B,Holder C")
 	ledgerPath := filepath.Join(dir, "ledger.json")
+	useKey(t, dir)
 
 	src, files := makeFiles(t)
 	kitA := filepath.Join(base, "a.sckit")
@@ -395,12 +409,150 @@ func TestReshare(t *testing.T) {
 	}
 }
 
+func TestLedgerIsEncrypted(t *testing.T) {
+	setClock(t, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
+	base := t.TempDir()
+	dir := filepath.Join(base, "set")
+	other := filepath.Join(base, "other")
+	mustCLI(t, "split", "-out", dir, "-labels", "Very Private Label,Holder B,Holder C")
+	mustCLI(t, "split", "-out", other)
+	ledgerPath := filepath.Join(dir, "ledger.json")
+	keyPath := filepath.Join(dir, "ledger-key.txt")
+
+	raw, _ := os.ReadFile(ledgerPath)
+	if strings.Contains(string(raw), "Very Private Label") || !strings.Contains(string(raw), "share-checkin-ledger-encrypted") {
+		t.Fatalf("the ledger is not encrypted:\n%s", raw)
+	}
+	t.Setenv(keyEnv, "")
+	if _, errOut, code := cli(t, "status", "-ledger", ledgerPath); code == 0 || !strings.Contains(errOut, "encrypted") {
+		t.Errorf("status without the key: exit %d, %s", code, errOut)
+	}
+	if out := mustCLI(t, "status", "-ledger", ledgerPath, "-key", keyPath); !strings.Contains(out, "The ledger is encrypted.") {
+		t.Errorf("status with -key:\n%s", out)
+	}
+	t.Setenv(keyEnv, keyPath)
+	mustCLI(t, "status", "-ledger", ledgerPath)
+	if _, errOut, code := cli(t, "status", "-ledger", ledgerPath, "-key", filepath.Join(other, "ledger-key.txt")); code == 0 ||
+		!strings.Contains(errOut, "different ledger") {
+		t.Errorf("status with another set's key: exit %d, %s", code, errOut)
+	}
+	// Saving keeps it encrypted.
+	mustCLI(t, "challenge", "-ledger", ledgerPath, "-holder", "1")
+	raw, _ = os.ReadFile(ledgerPath)
+	if strings.Contains(string(raw), "Very Private Label") {
+		t.Fatal("the ledger was saved unencrypted")
+	}
+}
+
+func TestEncryptLedger(t *testing.T) {
+	setClock(t, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
+	base := t.TempDir()
+	dir := filepath.Join(base, "set")
+	mustCLI(t, "split", "-out", dir)
+	// Make a plain ledger, as earlier versions wrote.
+	l, err := loadLedger(filepath.Join(dir, "ledger.json"), filepath.Join(dir, "ledger-key.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.SetKey(nil)
+	plain := filepath.Join(base, "plain.json")
+	if err := l.Save(plain); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(keyEnv, "")
+	if out := mustCLI(t, "status", "-ledger", plain); !strings.Contains(out, "not encrypted") {
+		t.Errorf("status of a plain ledger:\n%s", out)
+	}
+	newKey := filepath.Join(base, "new-key.txt")
+	mustCLI(t, "encrypt-ledger", "-ledger", plain, "-key-out", newKey)
+	if _, err := ledger.Load(plain); !errors.Is(err, ledger.ErrNeedKey) {
+		t.Fatalf("after encrypt-ledger, loading without a key: %v", err)
+	}
+	mustCLI(t, "status", "-ledger", plain, "-key", newKey)
+	if _, errOut, code := cli(t, "encrypt-ledger", "-ledger", plain, "-key-out", filepath.Join(base, "k2.txt")); code == 0 ||
+		!strings.Contains(errOut, "already encrypted") {
+		t.Errorf("encrypting twice: exit %d, %s", code, errOut)
+	}
+	if _, _, code := cli(t, "encrypt-ledger", "-ledger", plain, "-key-out", newKey); code == 0 {
+		t.Error("an existing key file was overwritten")
+	}
+}
+
+// If the ledger or its key is lost, k shares rebuild a working ledger:
+// the same check keys, lock key and fingerprint.
+func TestRebuildLedger(t *testing.T) {
+	setClock(t, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
+	base := t.TempDir()
+	dir := filepath.Join(base, "set")
+	mustCLI(t, "split", "-k", "2", "-n", "4", "-out", dir)
+	useKey(t, dir)
+	src, files := makeFiles(t)
+	kitA := filepath.Join(base, "a.sckit")
+	mustCLI(t, "lock", "-ledger", filepath.Join(dir, "ledger.json"), "-out", kitA, filepath.Join(src, "family"))
+
+	// The ledger and its key are gone; shares 1 and 3 remain.
+	os.Remove(filepath.Join(dir, "ledger.json"))
+	os.Remove(filepath.Join(dir, "ledger-key.txt"))
+	rebuilt := filepath.Join(base, "rebuilt")
+	out := mustCLI(t, "rebuild-ledger", "-out", rebuilt, "-labels", "Holder A,Holder B,Holder C,Holder D",
+		"-kit", kitA, shareFile(dir, 1), shareFile(dir, 3))
+	if !strings.Contains(out, "opened 1 kit(s)") {
+		t.Errorf("rebuild output:\n%s", out)
+	}
+	newLedger := filepath.Join(rebuilt, "ledger.json")
+	useKey(t, rebuilt)
+
+	// Holders 2 and 4, whose shares were not used, pass check-ins.
+	for _, h := range []int{2, 4} {
+		if !checkIn(t, newLedger, h, shareFile(dir, h)) {
+			t.Errorf("holder %d failed a check-in against the rebuilt ledger", h)
+		}
+	}
+	// The fingerprint and lock key are the same: combine confirms, and a kit
+	// locked with the rebuilt ledger opens with the original shares.
+	mustCLI(t, "combine", "-ledger", newLedger, shareFile(dir, 2), shareFile(dir, 4))
+	kitB := filepath.Join(base, "b.sckit")
+	mustCLI(t, "lock", "-ledger", newLedger, "-out", kitB, filepath.Join(src, "single.txt"))
+	restored := filepath.Join(t.TempDir(), "r")
+	mustCLI(t, "unlock", "-kit", kitB, "-out", restored, shareFile(dir, 2), shareFile(dir, 4))
+	if got, _ := os.ReadFile(filepath.Join(restored, "single.txt")); !bytes.Equal(got, files["single.txt"]) {
+		t.Error("kit locked with the rebuilt ledger has wrong contents")
+	}
+	// The verified kit was recorded, so a reshare re-wraps it.
+	status := mustCLI(t, "status", "-ledger", newLedger)
+	if !strings.Contains(status, kitA) {
+		t.Errorf("status lacks the recorded kit:\n%s", status)
+	}
+
+	// Wrong shares are caught when a kit or an extra share can tell.
+	other := filepath.Join(base, "other")
+	mustCLI(t, "split", "-k", "2", "-n", "4", "-out", other)
+	mixed := filepath.Join(base, "mixed")
+	if _, _, code := cli(t, "rebuild-ledger", "-out", mixed, "-kit", kitA, shareFile(other, 1), shareFile(other, 2)); code == 0 {
+		t.Error("another set's shares were accepted for this set's kit")
+	}
+	// A damaged share 3 (still with a valid checksum) next to good shares
+	// 1 and 2: three shares that don't fit one polynomial are refused.
+	bad, _ := readShare(shareFile(dir, 3))
+	bad.Value[0] ^= 1
+	badPath := filepath.Join(base, "bad-share.txt")
+	os.WriteFile(badPath, []byte(share.FormatFile(bad)), 0o600)
+	if _, errOut, code := cli(t, "rebuild-ledger", "-out", mixed, shareFile(dir, 1), shareFile(dir, 2), badPath); code == 0 ||
+		!strings.Contains(errOut, "don't fit together") {
+		t.Errorf("an inconsistent share was accepted: %s", errOut)
+	}
+	if _, err := os.Stat(mixed); err == nil {
+		t.Error("a failed rebuild left a folder behind")
+	}
+}
+
 // A reshare that fails must leave everything exactly as it was.
 func TestReshareChangesNothingOnFailure(t *testing.T) {
 	setClock(t, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
 	base := t.TempDir()
 	dir := filepath.Join(base, "set")
 	mustCLI(t, "split", "-out", dir)
+	useKey(t, dir)
 	other := filepath.Join(base, "other")
 	mustCLI(t, "split", "-out", other)
 	ledgerPath := filepath.Join(dir, "ledger.json")
@@ -451,6 +603,7 @@ func TestReshareChangesNothingOnFailure(t *testing.T) {
 func TestErrors(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "kit")
 	mustCLI(t, "split", "-out", dir)
+	useKey(t, dir)
 	cases := [][]string{
 		{},
 		{"nonsense"},

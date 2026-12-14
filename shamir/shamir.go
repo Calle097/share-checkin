@@ -83,6 +83,14 @@ func eval(s byte, c []byte, x byte) byte {
 // interpolation at x = 0. Given fewer than k shares it returns a wrong secret
 // without an error (it can't tell), so callers must verify the result.
 func Combine(shares []Share) ([]byte, error) {
+	return Interpolate(shares, 0)
+}
+
+// Interpolate evaluates the sharing polynomials at x from at least k
+// shares: at x = 0 that is the secret, and at x = i it is share i. So k
+// shares also determine every other share of the set. Like Combine, it
+// can't tell when it is given too few shares.
+func Interpolate(shares []Share, x byte) ([]byte, error) {
 	if len(shares) < 2 {
 		return nil, fmt.Errorf("%w: need at least 2 shares, got %d", ErrBadShares, len(shares))
 	}
@@ -103,20 +111,20 @@ func Combine(shares []Share) ([]byte, error) {
 		seen[s.X] = true
 	}
 
-	secret := make([]byte, size)
+	out := make([]byte, size)
 	for i, si := range shares {
-		// Lagrange basis polynomial for share i, evaluated at 0:
-		// the product over j != i of x_j / (x_i - x_j). In GF(2^8),
+		// Lagrange basis polynomial for share i, evaluated at x:
+		// the product over j != i of (x - x_j) / (x_i - x_j). In GF(2^8),
 		// subtraction is XOR.
 		basis := byte(1)
 		for j, sj := range shares {
 			if i != j {
-				basis = mul(basis, mul(sj.X, inv(si.X^sj.X)))
+				basis = mul(basis, mul(x^sj.X, inv(si.X^sj.X)))
 			}
 		}
-		for b := range secret {
-			secret[b] ^= mul(basis, si.Y[b])
+		for b := range out {
+			out[b] ^= mul(basis, si.Y[b])
 		}
 	}
-	return secret, nil
+	return out, nil
 }

@@ -64,7 +64,16 @@ type Ledger struct {
 	Holders      []*Holder      `json:"holders"`
 	Kits         []KitRecord    `json:"kits,omitempty"`
 	Retired      []RetiredEpoch `json:"retiredEpochs,omitempty"`
+
+	key *Key // when set, Save writes the ledger encrypted with it
 }
+
+// SetKey makes Save encrypt the ledger with k, or write it in plain JSON
+// when k is nil.
+func (l *Ledger) SetKey(k *Key) { l.key = k }
+
+// Encrypted reports whether Save will encrypt the ledger.
+func (l *Ledger) Encrypted() bool { return l.key != nil }
 
 // KitRecord remembers a kit locked for this set, so a reshare can find and
 // re-wrap it.
@@ -216,6 +225,7 @@ func (l *Ledger) Advance(threshold int, keys []checkin.Key, labels []string,
 			next.Kits[i].Epoch = next.Epoch
 		}
 	}
+	next.key = l.key
 	*l = *next
 	return nil
 }
@@ -415,10 +425,20 @@ func (l *Ledger) Status(now time.Time) Report {
 
 // Save writes the ledger atomically: to a temporary file in the same
 // folder, then renamed over the old one.
+//
+// If the ledger has a key (see SetKey), it is written encrypted.
 func (l *Ledger) Save(path string) error {
 	data, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
 		return err
+	}
+	if l.key != nil {
+		sealed, err := sealLedger(data, l.key, l.SetLabel())
+		clear(data)
+		if err != nil {
+			return err
+		}
+		data = sealed
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".ledger-*.tmp")
 	if err != nil {
@@ -440,10 +460,31 @@ func (l *Ledger) Save(path string) error {
 }
 
 // Load reads and validates a ledger file.
+// An encrypted ledger needs its key: use LoadWithKey.
 func Load(path string) (*Ledger, error) {
+	return LoadWithKey(path, nil)
+}
+
+// LoadWithKey reads and validates a ledger file, decrypting it with key if
+// it is encrypted. A loaded encrypted ledger keeps its key, so Save writes
+// it encrypted again. A plain ledger loads without a key.
+func LoadWithKey(path string, key *Key) (*Ledger, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
+	}
+	var probe struct {
+		Format string `json:"format"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	encrypted := probe.Format == encryptedFormat
+	if encrypted {
+		if data, err = openLedger(data, key); err != nil {
+			return nil, err
+		}
+		defer clear(data)
 	}
 	var l Ledger
 	if err := json.Unmarshal(data, &l); err != nil {
@@ -451,6 +492,9 @@ func Load(path string) (*Ledger, error) {
 	}
 	if err := l.validate(); err != nil {
 		return nil, err
+	}
+	if encrypted {
+		l.key = key
 	}
 	return &l, nil
 }

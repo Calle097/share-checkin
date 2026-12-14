@@ -7,6 +7,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"flag"
@@ -54,6 +55,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		"lock":      cmdLock,
 		"unlock":    cmdUnlock,
 		"reshare":   cmdReshare,
+
+		"encrypt-ledger": cmdEncryptLedger,
+		"rebuild-ledger": cmdRebuildLedger,
 	}
 	name := args[0]
 	if name == "help" || name == "-h" || name == "--help" {
@@ -93,6 +97,12 @@ Owner commands:
   combine    Rebuild the key from shares and confirm it against the ledger
   page       Make a holder's offline check-in page from their share file
 
+  encrypt-ledger  Encrypt a ledger made by an earlier version, with a new key file
+  rebuild-ledger  Make a new ledger from k shares, if the ledger or its key is lost
+
+The ledger is encrypted. Commands that use it take its key file with -key,
+or from the SHARE_CHECKIN_KEY environment variable.
+
 Holder commands:
   answer     Turn a challenge into a check-in code (what the check-in page does)
   unlock     Open a kit with enough shares and extract its files
@@ -121,11 +131,18 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 	labels := fs.String("labels", "", `holder labels, comma-separated (default "Holder 1,Holder 2,...")`)
 	interval := fs.Int("interval", ledger.DefaultIntervalDays, "days between check-ins")
 	out := fs.String("out", "", "new folder for the ledger and the shares (required)")
+	keyOut := fs.String("key-out", "", "where to write the ledger's key file (default: ledger-key.txt in the new folder)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if err := requireFlag(fs, "out", *out); err != nil {
 		return err
+	}
+	keyPath := *keyOut
+	if keyPath == "" {
+		keyPath = filepath.Join(*out, "ledger-key.txt")
+	} else if _, err := os.Lstat(keyPath); err == nil {
+		return fmt.Errorf("%s already exists; choose a new name so nothing is overwritten", keyPath)
 	}
 	if *k < 2 || *n < *k || *n > 255 {
 		return fmt.Errorf("need 2 <= k <= n <= 255 (got k=%d, n=%d)", *k, *n)
@@ -170,6 +187,11 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	key := ledger.NewKey()
+	l.SetKey(&key)
+	if err := writeKeyFile(keyPath, key, l.SetLabel()); err != nil {
+		return err
+	}
 	ledgerPath := filepath.Join(*out, "ledger.json")
 	if err := l.Save(ledgerPath); err != nil {
 		return err
@@ -177,17 +199,193 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 
 	fmt.Fprintln(stdout, banner)
 	fmt.Fprintf(stdout, "\nCreated set %s: %d shares, any %d rebuild the key.\n", l.SetLabel(), *n, *k)
-	fmt.Fprintf(stdout, "  Ledger (you keep this):    %s\n", ledgerPath)
-	fmt.Fprintf(stdout, "  Shares (hand these out):   %s\n", sharesDir)
+	fmt.Fprintf(stdout, "  Ledger (you keep this, encrypted): %s\n", ledgerPath)
+	fmt.Fprintf(stdout, "  Ledger key (keep it elsewhere):    %s\n", keyPath)
+	fmt.Fprintf(stdout, "  Shares (hand these out):           %s\n", sharesDir)
 	printPagesNote(stdout, pages)
 	fmt.Fprintf(stdout, `
 Next steps:
-  1. Give each holder their share in person, and compare the set label (%s).
-  2. Do a first check-in with each holder right away, to prove their share works:
-       share-checkin challenge -ledger %s -holder 1
-  3. Delete the shares folder from this computer once they are handed out.
+  1. Move the ledger key away from the ledger: to a USB stick, a password manager
+     or a printout. Give it to commands with -key, or set %s to its path.
+  2. Give each holder their share in person, and compare the set label (%s).
+  3. Do a first check-in with each holder right away, to prove their share works:
+       share-checkin challenge -ledger %s -key <ledger key> -holder 1
+  4. Delete the shares folder from this computer once they are handed out.
      Keeping all the shares in one place defeats the point of splitting.
-`, l.SetLabel(), ledgerPath)
+`, keyEnv, l.SetLabel(), ledgerPath)
+	return nil
+}
+
+func cmdEncryptLedger(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("encrypt-ledger", stderr)
+	ledgerPath := fs.String("ledger", "", "the plain ledger to encrypt (required)")
+	keyOut := fs.String("key-out", "", "where to write the new key file (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "ledger", *ledgerPath); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "key-out", *keyOut); err != nil {
+		return err
+	}
+	l, err := ledger.Load(*ledgerPath)
+	if errors.Is(err, ledger.ErrNeedKey) {
+		return errors.New("this ledger is already encrypted")
+	}
+	if err != nil {
+		return err
+	}
+	key := ledger.NewKey()
+	if err := writeKeyFile(*keyOut, key, l.SetLabel()); err != nil {
+		return err
+	}
+	l.SetKey(&key)
+	if err := l.Save(*ledgerPath); err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, banner)
+	fmt.Fprintf(stdout, "\nEncrypted the ledger %s. Its key is in %s.\n", *ledgerPath, *keyOut)
+	fmt.Fprintf(stdout, "Keep the key away from the ledger, and give it with -key or %s.\n", keyEnv)
+	return nil
+}
+
+// cmdRebuildLedger makes a new ledger from k shares, for when the ledger or
+// its key is lost. k shares determine every share of the set, so every
+// holder's check key can be recomputed, along with the lock key and the
+// fingerprint. The history and the list of kits can't be.
+func cmdRebuildLedger(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("rebuild-ledger", stderr)
+	out := fs.String("out", "", "new folder for the rebuilt ledger and its key (required)")
+	labels := fs.String("labels", "", `holder labels, comma-separated (default "Holder 1,Holder 2,...")`)
+	interval := fs.Int("interval", ledger.DefaultIntervalDays, "days between check-ins")
+	var kits listFlag
+	fs.Var(&kits, "kit", "a kit of this set to verify the shares against and record (can be repeated)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "out", *out); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(*out); err == nil {
+		return fmt.Errorf("%s already exists; choose a new folder", *out)
+	}
+	secret, first, err := rebuildSecret(fs.Args())
+	if err != nil {
+		return err
+	}
+	defer clear(secret)
+	total := int(first.Total)
+	var labelList []string
+	if *labels != "" {
+		for l := range strings.SplitSeq(*labels, ",") {
+			labelList = append(labelList, strings.TrimSpace(l))
+		}
+		if len(labelList) != total {
+			return fmt.Errorf("%d labels given for the set's %d holders", len(labelList), total)
+		}
+	}
+
+	// Every share of the set, recomputed from the ones given.
+	var given []shamir.Share
+	for _, f := range fs.Args() {
+		s, err := readShare(f)
+		if err != nil {
+			return err
+		}
+		given = append(given, shamir.Share{X: s.Index, Y: s.Value[:]})
+	}
+	// Shares beyond k must fit the polynomial the first k define.
+	need := int(first.Threshold)
+	for _, extra := range given[need:] {
+		v, err := shamir.Interpolate(given[:need], extra.X)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(v, extra.Y) {
+			return errors.New("the shares don't fit together: at least one is wrong or damaged")
+		}
+	}
+	keys := make([]checkin.Key, total)
+	for i := range total {
+		value, err := shamir.Interpolate(given, byte(i+1))
+		if err != nil {
+			return err
+		}
+		s := share.Share{SetID: first.SetID, Epoch: first.Epoch, Threshold: first.Threshold, Total: first.Total, Index: byte(i + 1)}
+		copy(s.Value[:], value)
+		clear(value)
+		if keys[i], err = checkin.DeriveKey(s); err != nil {
+			return err
+		}
+	}
+
+	// Kits named with -kit prove the shares are right (with exactly k shares
+	// nothing else can) and are recorded in the new ledger.
+	type kitInfo struct{ path, id string }
+	var verified []kitInfo
+	for _, p := range kits {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return err
+		}
+		f, err := os.Open(abs)
+		if err != nil {
+			return err
+		}
+		archive, err := recovery.OpenKit(bufio.NewReader(f), secret, first)
+		f.Close()
+		clear(archive)
+		if err != nil {
+			return fmt.Errorf("%s: %w", abs, err)
+		}
+		_, id, err := kit.Inspect(abs)
+		if err != nil {
+			return err
+		}
+		verified = append(verified, kitInfo{abs, id})
+	}
+
+	fp, err := checkin.SecretFingerprint(secret, first.SetID)
+	if err != nil {
+		return err
+	}
+	lockKey, err := kit.LockKey(secret, first.SetID)
+	if err != nil {
+		return err
+	}
+	l, err := ledger.New(first.SetID, first.Epoch, int(first.Threshold), keys, labelList, fp, lockKey, *interval, now())
+	if err != nil {
+		return err
+	}
+	for _, v := range verified {
+		l.RecordKit(v.id, v.path, l.Epoch, now())
+	}
+	if err := os.MkdirAll(*out, 0o700); err != nil {
+		return err
+	}
+	key := ledger.NewKey()
+	l.SetKey(&key)
+	keyPath := filepath.Join(*out, "ledger-key.txt")
+	if err := writeKeyFile(keyPath, key, l.SetLabel()); err != nil {
+		return err
+	}
+	ledgerPath := filepath.Join(*out, "ledger.json")
+	if err := l.Save(ledgerPath); err != nil {
+		return err
+	}
+
+	fmt.Fprintln(stdout, banner)
+	fmt.Fprintf(stdout, "\nRebuilt the ledger for set %s, epoch %d: %d holders, any %d rebuild the key.\n",
+		l.SetLabel(), l.Epoch, l.Total, l.Threshold)
+	fmt.Fprintf(stdout, "  Ledger: %s\n  Ledger key (keep it elsewhere): %s\n", ledgerPath, keyPath)
+	if len(verified) > 0 {
+		fmt.Fprintf(stdout, "  The shares opened %d kit(s), which are recorded.\n", len(verified))
+	} else {
+		fmt.Fprintln(stdout, "  Tip: name a kit with -kit to prove the shares are the right ones.")
+	}
+	fmt.Fprintln(stdout, "\nThe check-in history and the list of kits could not be recovered. Name other kits")
+	fmt.Fprintln(stdout, "with -kit in your next reshare, so they are re-wrapped too.")
 	return nil
 }
 
@@ -294,8 +492,8 @@ func rebuildSecret(files []string) ([]byte, share.Share, error) {
 }
 
 // checkAgainstLedger confirms a rebuilt secret against a ledger's fingerprint.
-func checkAgainstLedger(path string, secret []byte, s share.Share) error {
-	l, err := ledger.Load(path)
+func checkAgainstLedger(path, keyPath string, secret []byte, s share.Share) error {
+	l, err := loadLedger(path, keyPath)
 	if err != nil {
 		return err
 	}
@@ -315,6 +513,7 @@ func checkAgainstLedger(path string, secret []byte, s share.Share) error {
 func cmdCombine(args []string, stdout, stderr io.Writer) error {
 	fs := newFlags("combine", stderr)
 	ledgerPath := fs.String("ledger", "", "ledger to confirm the rebuilt key against (optional)")
+	keyPath := keyFlag(fs)
 	show := fs.Bool("show-key", false, "print the rebuilt key (for testing only)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -327,7 +526,7 @@ func cmdCombine(args []string, stdout, stderr io.Writer) error {
 
 	fmt.Fprintln(stdout, banner)
 	if *ledgerPath != "" {
-		if err := checkAgainstLedger(*ledgerPath, secret, first); err != nil {
+		if err := checkAgainstLedger(*ledgerPath, *keyPath, secret, first); err != nil {
 			return err
 		}
 		fmt.Fprintf(stdout, "\nRebuilt the key from %d shares. It matches the ledger's fingerprint.\n", len(fs.Args()))
@@ -373,14 +572,53 @@ func cmdAnswer(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func loadLedgerAndHolder(fs *flag.FlagSet, ledgerPath string, holder int) (*ledger.Ledger, *ledger.Holder, error) {
+// keyEnv names the environment variable that can hold the ledger key file's
+// path, so it needn't be given with -key every time.
+const keyEnv = "SHARE_CHECKIN_KEY"
+
+// keyFlag adds the -key flag for the ledger's key file.
+func keyFlag(fs *flag.FlagSet) *string {
+	return fs.String("key", "", "the ledger's key file (or set "+keyEnv+")")
+}
+
+// loadLedger loads a ledger, decrypting it with the key file from -key or
+// the SHARE_CHECKIN_KEY environment variable when it is encrypted.
+func loadLedger(path, keyPath string) (*ledger.Ledger, error) {
+	if keyPath == "" {
+		keyPath = os.Getenv(keyEnv)
+	}
+	var key *ledger.Key
+	if keyPath != "" {
+		k, err := ledger.ReadKeyFile(keyPath)
+		if err != nil {
+			return nil, err
+		}
+		key = &k
+	}
+	return ledger.LoadWithKey(path, key)
+}
+
+// writeKeyFile writes a new ledger key file, refusing to overwrite one.
+func writeKeyFile(path string, k ledger.Key, setLabel string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(ledger.FormatKeyFile(k, setLabel)); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func loadLedgerAndHolder(fs *flag.FlagSet, ledgerPath, keyPath string, holder int) (*ledger.Ledger, *ledger.Holder, error) {
 	if err := requireFlag(fs, "ledger", ledgerPath); err != nil {
 		return nil, nil, err
 	}
 	if holder == 0 {
 		return nil, nil, fmt.Errorf("%s: the -holder flag is required", fs.Name())
 	}
-	l, err := ledger.Load(ledgerPath)
+	l, err := loadLedger(ledgerPath, keyPath)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -394,11 +632,12 @@ func loadLedgerAndHolder(fs *flag.FlagSet, ledgerPath string, holder int) (*ledg
 func cmdChallenge(args []string, stdout, stderr io.Writer) error {
 	fs := newFlags("challenge", stderr)
 	ledgerPath := fs.String("ledger", "", "your ledger file (required)")
+	keyPath := keyFlag(fs)
 	holder := fs.Int("holder", 0, "holder number (required)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	l, h, err := loadLedgerAndHolder(fs, *ledgerPath, *holder)
+	l, h, err := loadLedgerAndHolder(fs, *ledgerPath, *keyPath, *holder)
 	if err != nil {
 		return err
 	}
@@ -431,6 +670,7 @@ When they reply:
 func cmdVerify(args []string, stdout, stderr io.Writer) error {
 	fs := newFlags("verify", stderr)
 	ledgerPath := fs.String("ledger", "", "your ledger file (required)")
+	keyPath := keyFlag(fs)
 	holder := fs.Int("holder", 0, "holder number (required)")
 	code := fs.String("code", "", "the 6-digit code the holder read back (required)")
 	if err := fs.Parse(args); err != nil {
@@ -439,7 +679,7 @@ func cmdVerify(args []string, stdout, stderr io.Writer) error {
 	if err := requireFlag(fs, "code", *code); err != nil {
 		return err
 	}
-	l, h, err := loadLedgerAndHolder(fs, *ledgerPath, *holder)
+	l, h, err := loadLedgerAndHolder(fs, *ledgerPath, *keyPath, *holder)
 	if err != nil {
 		return err
 	}
@@ -470,21 +710,28 @@ func cmdVerify(args []string, stdout, stderr io.Writer) error {
 func cmdStatus(args []string, stdout, stderr io.Writer) error {
 	fs := newFlags("status", stderr)
 	ledgerPath := fs.String("ledger", "", "your ledger file (required)")
+	keyPath := keyFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if err := requireFlag(fs, "ledger", *ledgerPath); err != nil {
 		return err
 	}
-	l, err := ledger.Load(*ledgerPath)
+	l, err := loadLedger(*ledgerPath, *keyPath)
 	if err != nil {
 		return err
 	}
 	t := now()
 	r := l.Status(t)
 	fmt.Fprintln(stdout, banner)
-	fmt.Fprintf(stdout, "\nSet %s, epoch %d: any %d of %d shares rebuild the key. Check-in every %d days.\n\n",
+	fmt.Fprintf(stdout, "\nSet %s, epoch %d: any %d of %d shares rebuild the key. Check-in every %d days.\n",
 		l.SetLabel(), l.Epoch, r.Threshold, r.Total, l.IntervalDays)
+	if l.Encrypted() {
+		fmt.Fprintln(stdout, "The ledger is encrypted.")
+	} else {
+		fmt.Fprintln(stdout, "WARNING: the ledger is not encrypted. Run: share-checkin encrypt-ledger -ledger <ledger> -key-out <new key file>")
+	}
+	fmt.Fprintln(stdout)
 
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "#\tHOLDER\tSTATE\tLAST PASSED\tNEXT DUE")
@@ -547,6 +794,7 @@ func (f *listFlag) Set(v string) error { *f = append(*f, v); return nil }
 func cmdReshare(args []string, stdout, stderr io.Writer) error {
 	fs := newFlags("reshare", stderr)
 	ledgerPath := fs.String("ledger", "", "your ledger file (required)")
+	keyPath := keyFlag(fs)
 	out := fs.String("out", "", "new folder for the new shares (required)")
 	k := fs.Int("k", 0, "shares needed after the reshare (default: unchanged)")
 	remove := fs.String("remove", "", "holder numbers to remove, comma-separated, such as 2 or 2,3")
@@ -566,7 +814,7 @@ func cmdReshare(args []string, stdout, stderr io.Writer) error {
 	if _, err := os.Lstat(*out); err == nil {
 		return fmt.Errorf("%s already exists; choose a new folder so nothing is overwritten", *out)
 	}
-	l, err := ledger.Load(*ledgerPath)
+	l, err := loadLedger(*ledgerPath, *keyPath)
 	if err != nil {
 		return err
 	}
@@ -619,7 +867,7 @@ func cmdReshare(args []string, stdout, stderr io.Writer) error {
 	if first.Epoch != l.Epoch {
 		return fmt.Errorf("these shares are from epoch %d, but the ledger is at epoch %d", first.Epoch, l.Epoch)
 	}
-	if err := checkAgainstLedger(*ledgerPath, secret, first); err != nil {
+	if err := checkAgainstLedger(*ledgerPath, *keyPath, secret, first); err != nil {
 		return err
 	}
 	setID, err := l.SetIDBytes()
@@ -790,7 +1038,8 @@ func cmdPage(args []string, stdout, stderr io.Writer) error {
 
 func cmdLock(args []string, stdout, stderr io.Writer) error {
 	fs := newFlags("lock", stderr)
-	ledgerPath := fs.String("ledger", "", "your ledger file (required; only its public lock key is used)")
+	ledgerPath := fs.String("ledger", "", "your ledger file (required): gives the lock key and records the kit")
+	keyPath := keyFlag(fs)
 	out := fs.String("out", "", "kit file to create, such as kit.sckit (required)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -808,7 +1057,7 @@ func cmdLock(args []string, stdout, stderr io.Writer) error {
 	if _, err := os.Lstat(*out); err == nil {
 		return fmt.Errorf("%s already exists; choose a new name so nothing is overwritten", *out)
 	}
-	l, err := ledger.Load(*ledgerPath)
+	l, err := loadLedger(*ledgerPath, *keyPath)
 	if err != nil {
 		return err
 	}
@@ -893,6 +1142,7 @@ func cmdUnlock(args []string, stdout, stderr io.Writer) error {
 	kitPath := fs.String("kit", "", "the kit file to open (required)")
 	out := fs.String("out", "", "new folder to put the files in (required)")
 	ledgerPath := fs.String("ledger", "", "ledger to confirm the rebuilt key against (optional)")
+	keyPath := keyFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -912,7 +1162,7 @@ func cmdUnlock(args []string, stdout, stderr io.Writer) error {
 	}
 	defer clear(secret)
 	if *ledgerPath != "" {
-		if err := checkAgainstLedger(*ledgerPath, secret, first); err != nil {
+		if err := checkAgainstLedger(*ledgerPath, *keyPath, secret, first); err != nil {
 			return err
 		}
 	}
@@ -950,6 +1200,7 @@ func size(n int64) string {
 func cmdCalendar(args []string, stdout, stderr io.Writer) error {
 	fs := newFlags("calendar", stderr)
 	ledgerPath := fs.String("ledger", "", "your ledger file (required)")
+	keyPath := keyFlag(fs)
 	out := fs.String("out", "", "calendar file to write, such as checkins.ics (required)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -960,7 +1211,7 @@ func cmdCalendar(args []string, stdout, stderr io.Writer) error {
 	if err := requireFlag(fs, "out", *out); err != nil {
 		return err
 	}
-	l, err := ledger.Load(*ledgerPath)
+	l, err := loadLedger(*ledgerPath, *keyPath)
 	if err != nil {
 		return err
 	}

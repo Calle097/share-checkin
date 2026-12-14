@@ -23,7 +23,7 @@ When something changes (a holder loses their page, falls out of the picture, or 
 
 ## 2. Roles
 
-- **Owner:** creates the split and keeps the *ledger*, a record with one *check key* per holder.
+- **Owner:** creates the split and keeps the *ledger*, a record with one *check key* per holder. The ledger is encrypted, and its key file is kept somewhere else (section 6.11).
 - **Holders:** each keep one share, as an offline HTML check-in page (section 6.7) plus a text file that serves as a printable backup.
 
 ## 3. The secret
@@ -265,6 +265,32 @@ share-checkin reshare -ledger ledger.json -out new-folder [-remove 2] [-add "Hol
 
 **A reshare needs *k* current holders,** the same quorum as unlocking (section 7.6). That is why check-ins matter: they tell you while you still have *k*.
 
+### 6.11 The encrypted ledger
+
+The ledger holds the holder list, the check keys, open challenges, check-in history and kit paths. None of it opens a kit or rebuilds a share (section 7.2), but it is private, and it would let someone fake passing check-ins. So it is stored encrypted.
+
+**A key file, not a password.** `split` creates a **ledger key**: 256 random bits in a small text file, `ledger-key.txt`, written as `SLK1-…` with a checksum against typos. There is nothing to guess. The protection comes from keeping the key file *apart from* the ledger: on a USB stick, in a password manager, or printed. Commands take it with `-key`, or from the `SHARE_CHECKIN_KEY` environment variable. A password option with a slow key-derivation function could be added later, but this project's starting point is that passwords are the weak point, so it uses a key file.
+
+**Format.** The encrypted ledger is a JSON envelope: format, version, set label, key ID, nonce and ciphertext.
+- The ciphertext is the plain ledger JSON sealed with AES-256-GCM under `HKDF-SHA256(key, info = "share-checkin v1 ledger-encryption")`, with a fresh random nonce on every save.
+- The envelope's other fields are the additional data, so changing the visible set label, for example, makes the ledger fail to open.
+- The key ID (4 bytes of a hash of the key) lets the tool say "this key file belongs to a different ledger" instead of "damaged".
+
+**Older ledgers.** Plain ledgers from earlier versions still load. `status` warns about them, and `encrypt-ledger` converts one.
+
+**Losing the ledger or its key.** *k* shares determine the whole sharing polynomial, so they determine every share of the set (`shamir.Interpolate`). `rebuild-ledger` uses this to recompute every holder's share and from it their check key, plus the lock key and the fingerprint, then writes a new ledger with a new key file. Holders keep their pages and pass check-ins against the rebuilt ledger.
+
+What can't be recovered:
+- the check-in history;
+- the holders' labels, which can be given again with `-labels`;
+- the list of kits. Kits named with `-kit` are verified and recorded.
+
+Checking the shares:
+- With exactly *k* shares, a wrong share can't be detected from the shares alone; naming a kit proves them.
+- With more than *k*, the extra shares are cross-checked against the polynomial.
+
+Like a reshare, a rebuild brings *k* shares together on one computer.
+
 ## 7. Security analysis
 
 ### 7.1 What a check-in proves
@@ -275,9 +301,9 @@ It does **not** prove that the share hasn't been copied, that the holder will co
 
 ### 7.2 If the ledger is stolen
 
-The thief gets the holder list, their labels, and the check keys.
+The ledger is encrypted (section 6.11), so the ledger file alone gives a thief nothing beyond the set label. With the ledger *and* its key file, they get the holder list, their labels, the kit paths and the check keys:
 
-- **They can fake passing check-ins** for those holders. The owner would then believe a share is fine when it may not be. This is the main reason to keep the ledger private, and to encrypt it in a later version.
+- **They can fake passing check-ins** for those holders. The owner would then believe a share is fine when it may not be. This is why the key file should be kept apart from the ledger.
 - **They cannot recover any share.** With *k − 2* or fewer other shares, the target share is uniformly random, and a one-way hash of it reveals nothing.
 - **With *k − 1* shares,** the remaining share is fixed by the secret, so the check key (and the fingerprint) become a way to test guesses at the secret. That is infeasible because the secret is 256 random bits: 2²⁵⁶ guesses, or about 2¹²⁸ for a quantum computer using Grover's algorithm. **This is why the secret must never be a password or other guessable value.**
 
@@ -318,7 +344,7 @@ The design's defences:
 ### 7.7 Implementation limits
 
 - **Memory:** Go can't reliably wipe secrets from memory, and on Windows the page file and hibernation file add risk. Buffers are cleared where practical (`clear`), as a best effort only.
-- **Files:** in this proof of concept, the ledger and the share files are plain files.
+- **Files:** share files and holder pages are plain files by design. They have to work for their holders without any other key.
 
 ## 8. Testing
 
@@ -355,19 +381,24 @@ The code is checked against outside references, not only against itself:
   - new kits use the new lock key, and old shares can't reshare again;
   - missing and `-kit` kits are handled;
   - a damaged kit, another set's shares, too few shares or bad options leave every file byte-for-byte unchanged.
+- **Encrypted ledger:**
+  - no label, check key or lock key appears in the file;
+  - round trips, and saving again stays encrypted;
+  - a missing, wrong or damaged key, and a tampered set label or ciphertext, each give their own error;
+  - a key-file typo check, and plain ledgers still loading and converting.
+- **Rebuilding a lost ledger:** from shares 1 and 3 of a 2-of-4 set, holders 2 and 4 then pass check-ins with their untouched pages. `combine` confirms the fingerprint, and a kit locked with the rebuilt ledger opens with the original shares. Another set's shares and an inconsistent extra share are refused.
 - **Recovery logic and names:** every combination of shares; mixed sets, epochs and duplicates; another set's kit. A table of portable and non-portable file names, and archive checks that reject such names on every system, not just the one running the tests.
 
 ## 9. Not built yet
 
-1. **Encrypted ledger,** and **rebuilding a lost ledger from k shares.** The secret determines the lock key, check keys and fingerprint, so a lost ledger can be recreated (except its history).
-2. **Email automation (optional):** the tool sends challenge emails and reads replies by itself (SMTP is in Go's standard library; IMAP is not). Points to design:
+1. **Email automation (optional):** the tool sends challenge emails and reads replies by itself (SMTP is in Go's standard library; IMAP is not). Points to design:
    - Your email account and its login become part of the setup.
    - Replies are parsed for a 6-digit code only.
    - Automation must not weaken the "digits only, no links" habit.
    - An alternative is a "mailbox" relay that only passes challenges and codes, holds no secrets, and can disappear without losing anything.
-3. **Signed kits:** sign kits with an owner key (ML-DSA) so heirs can tell a kit really came from the owner.
-4. **Handing over kits with pages:** give every holder a copy of the kit together with their page, so heirs always know where it is. This is safe, because a kit needs *k* shares.
-5. **Offering the check-in to ReMemory,** an existing open-source tool that already covers the rest of the emergency-kit idea.
+2. **Signed kits:** sign kits with an owner key (ML-DSA) so heirs can tell a kit really came from the owner.
+3. **Handing over kits with pages:** give every holder a copy of the kit together with their page, so heirs always know where it is. This is safe, because a kit needs *k* shares.
+4. **Offering the check-in to ReMemory,** an existing open-source tool that already covers the rest of the emergency-kit idea.
 
 ## 10. Open questions
 
