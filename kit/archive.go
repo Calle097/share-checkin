@@ -51,8 +51,8 @@ func WriteArchive(w io.Writer, paths []string) (Summary, error) {
 	var sum Summary
 	seen := map[string]string{}
 	add := func(name, path string, info fs.FileInfo) error {
-		if !fs.ValidPath(name) {
-			return fmt.Errorf("kit: can't store %q", path)
+		if !PortableName(name) {
+			return fmt.Errorf("kit: %s has a name that can't be restored on every system (avoid \\ : < > \" | ? * and names like NUL)", path)
 		}
 		key := strings.ToLower(name) // Windows and macOS ignore case
 		if other, dup := seen[key]; dup {
@@ -151,13 +151,12 @@ func ExtractArchive(data []byte, dir string, lim Limits) (Summary, error) {
 	if _, err := os.Lstat(dir); err == nil {
 		return sum, fmt.Errorf("kit: %s already exists; choose a new folder", dir)
 	}
+	if _, err := CheckArchive(data, lim); err != nil {
+		return sum, err
+	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		// Includes zip.ErrInsecurePath for names like ../x or C:\x.
-		return sum, fmt.Errorf("kit: unsafe or invalid archive: %w", err)
-	}
-	if len(zr.File) > lim.MaxFiles {
-		return sum, fmt.Errorf("kit: archive has %d entries, more than the limit of %d", len(zr.File), lim.MaxFiles)
+		return sum, fmt.Errorf("%w: %v", ErrUnsafeArchive, err)
 	}
 
 	parent := filepath.Dir(dir)
@@ -177,9 +176,9 @@ func ExtractArchive(data []byte, dir string, lim Limits) (Summary, error) {
 
 	for _, f := range zr.File {
 		name := strings.TrimSuffix(f.Name, "/")
-		local, err := filepath.Localize(name)
+		local, err := filepath.Localize(name) // this system's own rules, on top of PortableName
 		if err != nil {
-			return sum, fmt.Errorf("kit: unsafe name in archive: %q", f.Name)
+			return sum, fmt.Errorf("%w: unsafe name %q", ErrUnsafeArchive, f.Name)
 		}
 		mode := f.Mode()
 		if mode.IsDir() {
@@ -189,7 +188,7 @@ func ExtractArchive(data []byte, dir string, lim Limits) (Summary, error) {
 			continue
 		}
 		if !mode.IsRegular() {
-			return sum, fmt.Errorf("kit: archive entry %q is not a regular file", f.Name)
+			return sum, fmt.Errorf("%w: %q is not a regular file", ErrUnsafeArchive, f.Name)
 		}
 		target := filepath.Join(tmp, local)
 		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {

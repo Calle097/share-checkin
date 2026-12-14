@@ -10,7 +10,7 @@ share-checkin splits a random key between people you trust (any *k* of *n* share
 
 A check-in takes a minute. You give the holder a 10-digit number, their share turns it into a 6-digit code, and they read the code back.
 
-It also locks files with the split key. **Locking needs no shares,** only the public lock key in your ledger. **Unlocking needs any *k* shares.** The encryption is post-quantum: a hybrid of ML-KEM-768 and X25519.
+It also locks files with the split key. **Locking needs no shares,** only the public lock key in your ledger. **Unlocking needs any *k* shares,** and heirs can do it from any holder's page in a browser, with no program to install. The encryption is post-quantum: a hybrid of ML-KEM-768 and X25519.
 
 ## Why
 
@@ -72,6 +72,14 @@ In real use, each share would be handed to its holder in person and then deleted
 
 `lock` only reads the files you name and writes a new kit file; it never changes or deletes your originals. `unlock` checks the whole kit before extracting anything, and always extracts into a new folder. Shares can be the text files or the holders' HTML pages.
 
+**Unlocking in a browser:** open any holder's page and expand **Recover the locked files**. Then:
+
+1. Choose the kit.
+2. Add the other holders' pages or share files, or type a code from a printed copy.
+3. Press **Unlock**, and download the files as a zip.
+
+Nothing leaves the computer.
+
 ## Status
 
 **Done: the Go core**
@@ -93,10 +101,14 @@ In real use, each share would be handed to its holder in person and then deleted
   - a fresh key per kit and chunked AES-256-GCM that detects any change, reordering or truncation;
   - unlocking with any *k* shares;
   - extraction that refuses hostile archives.
+- **Recovery from the holder page:**
+  - choose the kit and add other holders' pages, share files or typed codes;
+  - unlock and download the files as a zip;
+  - everything in the browser, offline, using the same Go recovery code as the command line.
+- **One set of file-name rules** that keeps kits restorable on Windows, macOS and Linux.
 
 **Next**
 
-- [ ] Unlocking from the holder page (choose the kit and the other holders' pages, then download the files)
 - [ ] Revoking and resharing (a new key epoch)
 - [ ] Encrypting the ledger
 - [ ] Optional email automation: send challenges and read the replies
@@ -125,6 +137,10 @@ The tests check the code against outside references, not just against itself:
   - status rules and calendar output
   - the full flow end to end
 - **The holder page in a real browser:** a test opens a generated page in headless Chrome (or Edge), types challenges into it and presses the button. The page must show exactly the codes the Go code computes, and must reject mistyped numbers. If no browser is found, the test is skipped.
+- **Recovery in a real browser:** a test plays an heir.
+  - It loads a damaged kit, tries a share from another set and a mistyped code, then adds the missing share as a file.
+  - It checks that the damaged kit is refused, then unlocks the good one.
+  - The zip the page offers must match the locked archive byte for byte (by SHA-256).
 - **Page lockdown:** every inline script and style must be allowed by hash, and nothing may load from outside.
 - **Kits:**
   - round trips at awkward sizes;

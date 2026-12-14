@@ -1,10 +1,25 @@
-// The holder page's user interface. It does no cryptography: the check-in
-// itself runs in the engine (Go compiled to WebAssembly), which defines the
-// global object shareCheckin.
+// The holder page's user interface. It does no cryptography: check-ins and
+// unlocking run in the engine (Go compiled to WebAssembly), which defines
+// the global object shareCheckin.
 "use strict";
 (() => {
   const byId = (id) => document.getElementById(id);
   const shareText = byId("share").textContent.trim();
+  const damaged = "This page seems to be damaged, so it can't work. Tell the person who gave it to you.";
+
+  function show(el, text, isError) {
+    el.textContent = text;
+    el.className = isError ? "error" : "";
+  }
+
+  function size(n) {
+    if (n >= 1 << 20) return (n / (1 << 20)).toFixed(1) + " MB";
+    if (n >= 1 << 10) return (n / (1 << 10)).toFixed(1) + " KB";
+    return n + " bytes";
+  }
+
+  // ---- Check-in ----
+
   const form = byId("checkin");
   const input = byId("challenge");
   const button = form.querySelector("button");
@@ -12,49 +27,178 @@
   const result = byId("result");
   const codeOut = byId("code");
 
-  const damaged = "This page seems to be damaged, so it can't make a code. Tell the person who gave it to you.";
-
-  function say(text, isError) {
-    message.textContent = text;
-    message.className = isError ? "error" : "";
-  }
-
   // Keep only digits, formatted like a phone number while typing.
   input.addEventListener("input", () => {
     const d = input.value.replace(/\D/g, "").slice(0, 10);
     input.value = [d.slice(0, 3), d.slice(3, 6), d.slice(6)].filter(Boolean).join("-");
     result.hidden = true;
-    say("", false);
+    show(message, "", false);
   });
 
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     const digits = input.value.replace(/\D/g, "");
     if (digits.length !== 10) {
-      say("The number has 10 digits. Check it and try again.", true);
+      show(message, "The number has 10 digits. Check it and try again.", true);
       return;
     }
     const r = globalThis.shareCheckin.answer(shareText, digits);
     if (r.error) {
-      say(r.badChallenge
+      show(message, r.badChallenge
         ? "That number doesn't look right: a digit is probably mistyped. Check it and try again."
         : damaged, true);
       return;
     }
     codeOut.textContent = r.code;
     result.hidden = false;
-    say("", false);
+    show(message, "", false);
   });
+
+  // ---- Recovery ----
+
+  const MAX_KIT = 330 * 1024 * 1024;
+  const kitInput = byId("kit-file");
+  const shareFiles = byId("share-files");
+  const shareTyped = byId("share-text");
+  const addTyped = byId("add-share-text");
+  const shareList = byId("share-list");
+  const shareStatus = byId("share-status");
+  const unlockButton = byId("unlock");
+  const recMessage = byId("recovery-message");
+  const recResult = byId("recovery-result");
+  const fileList = byId("file-list");
+  const download = byId("download");
+
+  let own = null;           // this page's share
+  const shares = new Map(); // share number -> share text
+  let kitFile = null;
+  let downloadURL = null;
+
+  const reasons = {
+    "too-few": "Not enough shares yet. Add more holders' pages or share files.",
+    "mixed": "The shares are from different sets.",
+    "duplicate": "The same share was added twice.",
+    "wrong-set": "These shares belong to a different set than this locked file. Check that it's the right file.",
+    "wrong-key": "These shares can't open this locked file, or the file has been changed. Check that it's the right file.",
+    "damaged": "The locked file is damaged or incomplete. Try another copy of it.",
+    "not-a-kit": "That file isn't a locked kit. Its name should end in .sckit.",
+    "too-big": "This locked file is too large for this page. Use the share-checkin program instead.",
+    "unsafe": "The locked file contains files with unsafe names, so this page won't hand it over.",
+  };
+
+  function addShare(text, from, typed) {
+    const info = globalThis.shareCheckin.parseShare(text);
+    if (info.error) {
+      show(recMessage, typed
+        ? "That code isn't a valid share. Check it for typos."
+        : from + " doesn't contain a share.", true);
+      return false;
+    }
+    if (info.setLabel !== own.setLabel || info.epoch !== own.epoch) {
+      show(recMessage, `${from} is a share for another set (${info.setLabel}), not this one (${own.setLabel}).`, true);
+      return false;
+    }
+    if (shares.has(info.index)) {
+      show(recMessage, `Share ${info.index} is already added.`, false);
+      return true;
+    }
+    shares.set(info.index, info.text);
+    show(recMessage, "", false);
+    render();
+    return true;
+  }
+
+  function render() {
+    const numbers = [...shares.keys()].sort((a, b) => a - b);
+    shareList.replaceChildren(...numbers.map((i) => {
+      const li = document.createElement("li");
+      li.textContent = `Share ${i} of ${own.total}` + (i === own.index ? " (this page)" : "");
+      return li;
+    }));
+    const have = shares.size;
+    const need = own.threshold;
+    shareStatus.textContent = have >= need
+      ? `${have} shares added: enough to unlock.`
+      : `${have} of the ${need} shares needed. Add ${need - have} more.`;
+    unlockButton.disabled = !(kitFile && have >= need);
+    recResult.hidden = true;
+  }
+
+  kitInput.addEventListener("change", () => {
+    kitFile = kitInput.files[0] || null;
+    show(recMessage, "", false);
+    render();
+  });
+
+  shareFiles.addEventListener("change", async () => {
+    for (const f of shareFiles.files) {
+      if (f.size > 16 * 1024 * 1024) {
+        show(recMessage, `${f.name} is too large to be a share file.`, true);
+        continue;
+      }
+      addShare(await f.text(), f.name, false);
+    }
+    shareFiles.value = "";
+  });
+
+  addTyped.addEventListener("click", () => {
+    const text = shareTyped.value.trim();
+    if (text && addShare(text, "That code", true)) {
+      shareTyped.value = "";
+    }
+  });
+
+  unlockButton.addEventListener("click", () => {
+    recResult.hidden = true;
+    if (kitFile.size > MAX_KIT) {
+      show(recMessage, reasons["too-big"], true);
+      return;
+    }
+    unlockButton.disabled = true;
+    show(recMessage, "Unlocking… this can take a little while for large files.", false);
+    // Let the message appear before the work starts.
+    setTimeout(async () => {
+      try {
+        const bytes = new Uint8Array(await kitFile.arrayBuffer());
+        const r = globalThis.shareCheckin.unlock(bytes, [...shares.values()]);
+        if (r.error) {
+          show(recMessage, reasons[r.reason] || "Unlocking failed: " + r.error, true);
+          return;
+        }
+        if (downloadURL) URL.revokeObjectURL(downloadURL);
+        downloadURL = URL.createObjectURL(new Blob([r.zip], { type: "application/zip" }));
+        download.href = downloadURL;
+        download.download = `set-${own.setLabel}-files.zip`;
+        fileList.replaceChildren(...r.files.map((f) => {
+          const li = document.createElement("li");
+          li.textContent = `${f.name} (${size(f.size)})`;
+          return li;
+        }));
+        recResult.hidden = false;
+        show(recMessage, "", false);
+      } catch (e) {
+        show(recMessage, "Something went wrong while unlocking. If it keeps happening, try another browser.", true);
+      } finally {
+        unlockButton.disabled = !(kitFile && shares.size >= own.threshold);
+      }
+    }, 50);
+  });
+
+  // ---- Start ----
 
   // Called by the engine once it is running.
   globalThis.shareCheckinReady = () => {
-    if (globalThis.shareCheckin.info(shareText).error) {
-      say(damaged, true);
+    own = globalThis.shareCheckin.parseShare(shareText);
+    if (own.error) {
+      show(message, damaged, true);
       return;
     }
-    input.disabled = false;
-    button.disabled = false;
-    say("", false);
+    shares.set(own.index, own.text);
+    for (const el of [input, button, kitInput, shareFiles, shareTyped, addTyped]) {
+      el.disabled = false;
+    }
+    render();
+    show(message, "", false);
     input.focus();
   };
 
@@ -65,8 +209,8 @@
     const go = new Go();
     WebAssembly.instantiate(bytes, go.importObject)
       .then((r) => go.run(r.instance))
-      .catch(() => say("This page couldn't start in this browser. Try another one, such as Chrome, Edge, Firefox or Safari.", true));
+      .catch(() => show(message, "This page couldn't start in this browser. Try another one, such as Chrome, Edge, Firefox or Safari.", true));
   } catch (e) {
-    say(damaged, true);
+    show(message, damaged, true);
   }
 })();

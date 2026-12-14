@@ -33,6 +33,40 @@
 <p>Read this code back to the person who started the check-in. That's all: never send this file.</p>
 </section>
 
+<details id="recovery">
+<summary>Recover the locked files</summary>
+<div class="stack">
+<p>Use this only when the locked files really need to be opened. A check-in never asks you to do this. You need:</p>
+<ul>
+<li>the locked file (its name ends in <code>.sckit</code>), and</li>
+<li>the pages or share files of other holders: this set needs {{.Threshold}} shares in all, and this page already counts as one.</li>
+</ul>
+<p>Everything stays on this computer. This page cannot send anything anywhere.</p>
+
+<label for="kit-file">1. Choose the locked file</label>
+<input type="file" id="kit-file" accept=".sckit" disabled>
+
+<label for="share-files">2. Add other holders' pages or share files</label>
+<input type="file" id="share-files" accept=".html,.htm,.txt" multiple disabled>
+
+<label for="share-text">Or type a share code from a printed copy</label>
+<textarea id="share-text" rows="3" spellcheck="false" autocomplete="off" placeholder="SC1-…" disabled></textarea>
+<button type="button" id="add-share-text" class="secondary" disabled>Add this code</button>
+
+<ul id="share-list"></ul>
+<p id="share-status"></p>
+<button type="button" id="unlock" disabled>Unlock the files</button>
+<p id="recovery-message" role="status" aria-live="polite"></p>
+
+<div id="recovery-result" hidden>
+<p><strong>Unlocked.</strong> The kit contains:</p>
+<ul id="file-list"></ul>
+<a id="download" class="button" href="#">Download the files (zip)</a>
+<p>Open the downloaded zip file to see the files. Keep them somewhere safe.</p>
+</div>
+</div>
+</details>
+
 <noscript><p class="error">This page needs JavaScript to work. Open it in a browser such as Chrome, Edge, Firefox or Safari.</p></noscript>
 </main>
 <div id="share" hidden>{{.ShareText}}</div>

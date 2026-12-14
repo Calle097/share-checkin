@@ -17,7 +17,9 @@ The weak spot is time. A split meant to last for years quietly decays: people lo
 
 To make the split useful, it also **locks files**: anyone with the owner's ledger can lock files into an encrypted *kit* without gathering any shares, and any *k* shares can unlock it (section 6.8).
 
-**Not in this proof of concept yet:** unlocking from the holder page, and revoking or resharing. These are listed in section 9.
+Kits can be unlocked with the command-line tool, or by heirs **from any holder's page in a browser** (section 6.9).
+
+**Not in this proof of concept yet:** revoking and resharing. These and other next steps are listed in section 9.
 
 ## 2. Roles
 
@@ -130,16 +132,16 @@ Stored in the ledger so that `combine` can confirm a rebuilt key is the right on
 
 ### 6.7 The holder page
 
-Each holder gets one self-contained HTML file, about 4 MB, that works offline in any modern browser. It contains:
+Each holder gets one self-contained HTML file, about 6 MB, that works offline in any modern browser. It contains:
 
 - the holder's share, as text in a hidden element;
-- **the check-in engine:** the same Go `share` and `checkin` packages the command-line tool uses, compiled to WebAssembly (`cmd/checkin-wasm`) and embedded as base64;
+- **the engine:** the same Go `share`, `checkin`, `recovery` and `kit` packages the command-line tool uses, compiled to WebAssembly (`cmd/checkin-wasm`) and embedded as base64;
 - Go's matching loader script (`wasm_exec.js`, copied from the Go installation that built the engine);
 - a small UI script (`page/ui.js`). It only reads the number, shows messages and displays the code; it does no cryptography.
 
 **Why WebAssembly instead of JavaScript.** Writing the check-in a second time in JavaScript would mean two implementations to keep in step. Compiling the Go code means the cryptography exists once, and a later recovery page can reuse the Shamir and decryption code as-is. The costs:
 
-- the page is about 4 MB instead of a few kilobytes, which is acceptable for a file handed over on a USB stick;
+- the page is about 6 MB instead of a few kilobytes, which is acceptable for a file handed over on a USB stick;
 - the engine inside the page is not readable source, but it can be rebuilt from this repository with the same Go version and compared;
 - there is no independent second implementation to cross-check against. The Go tests compensate by checking against RFC test values and a separately written reference (section 8).
 
@@ -211,7 +213,22 @@ The suite is the hybrid **ML-KEM-768 + X25519** KEM (`MLKEM768X25519` in Go's `c
 
 Signing kits with the owner's key (ML-DSA, now in Go's standard library) would add proof of origin; that is a possible later step.
 
+**Portable names.** File names are checked once, by the same rules everywhere: when locking (so a kit is never made that can't be restored), before extracting on the command line, and in the browser before offering a download. A name must be relative, without `.` or `..` parts, without characters Windows forbids (`\ : < > " | ? *` and control characters), without Windows device names (`CON`, `NUL`, `COM1` and so on, also with an extension), and without parts ending in a dot or space. The command line also applies its own operating system's rules on top.
+
 **Size limit.** Unlocking keeps the archive in memory, so this proof of concept caps a kit at 256 MB of files.
+
+### 6.9 Recovering from the page
+
+Any holder's page can open a kit, so heirs need no program, only a browser. The page has a **"Recover the locked files"** section, collapsed by default and clearly separate from the check-in, which says that a check-in never asks for this.
+
+1. Choose the locked kit file (`.sckit`).
+2. Add the other holders' pages or share files with a file picker, or type a share code from a printed copy. The page's own share is already counted. Each share is checked as it's added: a share from another set, a duplicate, or a code with a typo gets a plain-language message.
+3. Once enough shares are added, **Unlock** rebuilds the secret and decrypts the kit. As in the command-line tool, nothing is shown until the whole kit has verified.
+4. The page lists the files inside and offers the archive as a zip download, `set-<label>-files.zip`. The operating system opens it like any other zip.
+
+All of this runs in the engine, using the same `recovery` and `kit` code as the command line; `ui.js` only moves bytes and text between the page and the engine. Files are read locally with the browser's file APIs, and the Content-Security-Policy still forbids any network access. Before offering the download, the page checks the archive with the same portable rules as section 6.8. The download is then the verified archive, byte for byte as it was locked.
+
+**Limits:** a kit of up to about 330 MB. Large kits take a few seconds, because the engine runs without the processor's AES instructions.
 
 ## 7. Security analysis
 
@@ -282,17 +299,26 @@ The code is checked against outside references, not only against itself:
 
   All test files are generated from scratch.
 - **The holder page in a real browser.** The test opens a generated page in headless Chrome (or Edge), types challenges into it, and presses the button. The codes it shows must equal the Go codes, and mistyped or short numbers must produce the right messages. Separate tests check that every inline script and style is allowed by hash and that the page loads nothing from outside.
+- **Recovery in a real browser.** A second browser test plays an heir. It:
+  - loads a damaged kit;
+  - tries a share from another set and a mistyped code;
+  - adds the missing share as a file;
+  - checks that the damaged kit is refused;
+  - switches to the good kit and unlocks.
+
+  The SHA-256 of the zip the page offers must equal that of the archive that was locked.
+- **Recovery logic and names:** every combination of shares; mixed sets, epochs and duplicates; another set's kit. A table of portable and non-portable file names, and archive checks that reject such names on every system, not just the one running the tests.
 
 ## 9. Not built yet
 
-1. **Unlocking from the page:** the holder page gains a recovery mode. It would take the kit file and the other holders' pages or share texts, verify everything, and offer the files as a zip download. The engine already contains the code it needs.
-2. **Revoking and resharing:** a new random key for a new epoch, new shares, and old shares retired. Stored files' keys are re-wrapped, not re-encrypted. Old copies made before a reshare still open with old shares, and the tool must say so.
-3. **Encrypted ledger.**
-4. **Email automation (optional):** the tool sends challenge emails and reads replies by itself (SMTP is in Go's standard library; IMAP is not). Points to design:
+1. **Revoking and resharing:** a new random key for a new epoch, new shares, and old shares retired. Stored files' keys are re-wrapped, not re-encrypted. Old copies made before a reshare still open with old shares, and the tool must say so.
+2. **Encrypted ledger.**
+3. **Email automation (optional):** the tool sends challenge emails and reads replies by itself (SMTP is in Go's standard library; IMAP is not). Points to design:
    - Your email account and its login become part of the setup.
    - Replies are parsed for a 6-digit code only.
    - Automation must not weaken the "digits only, no links" habit.
    - An alternative is a "mailbox" relay that only passes challenges and codes, holds no secrets, and can disappear without losing anything.
+4. **Signed kits:** sign kits with an owner key (ML-DSA) so heirs can tell a kit really came from the owner.
 5. **Offering the check-in to ReMemory,** an existing open-source tool that already covers the rest of the emergency-kit idea.
 
 ## 10. Open questions

@@ -1,7 +1,12 @@
 package page
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +21,8 @@ import (
 	"time"
 
 	"share-checkin/checkin"
+	"share-checkin/kit"
+	"share-checkin/shamir"
 	"share-checkin/share"
 )
 
@@ -95,6 +102,8 @@ func TestPageContent(t *testing.T) {
 		"Proof of concept",
 		"set A0A1-A2A3 · share 2 of 3",
 		"Nobody, including the person who gave you this page",
+		"Recover the locked files",
+		"this set needs 2 shares in all",
 		`<div id="share" hidden>` + s.Text() + `</div>`,
 	} {
 		if !strings.Contains(doc, want) {
@@ -159,6 +168,221 @@ const harness = `(() => {
 
 var resultsRE = regexp.MustCompile(`(?s)<pre id="test-results">(.*?)</pre>`)
 
+// runInBrowser opens doc in a headless browser, waits for the harness to
+// write its JSON results into <pre id="test-results">, and decodes them
+// into out.
+func runInBrowser(t *testing.T, browser, doc string, out any) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "share-checkin-browser-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		// The browser may hold files briefly after exiting.
+		for range 10 {
+			if os.RemoveAll(dir) == nil {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}()
+	path := filepath.Join(dir, "page.html")
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pageURL := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(path), "/")}).String()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, browser,
+		"--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+		"--disable-extensions", "--disable-sync", "--user-data-dir="+filepath.Join(dir, "profile"),
+		"--virtual-time-budget=600000", "--dump-dom", pageURL)
+	dom, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("browser failed: %v", err)
+	}
+	m := resultsRE.FindSubmatch(dom)
+	if m == nil {
+		t.Fatalf("the page produced no results; did the engine start? DOM size %d bytes", len(dom))
+	}
+	if err := json.Unmarshal([]byte(html.UnescapeString(string(m[1]))), out); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// recoveryHarness plays an heir: it loads a damaged kit, tries a share from
+// another set, adds the missing share as a file, unlocks (which must fail on
+// the damaged kit), switches to the good kit, unlocks again and hashes the
+// zip the page offers for download.
+const recoveryHarness = `(() => {
+  const P = %s;
+  const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  let captured = null;
+  const createURL = URL.createObjectURL.bind(URL);
+  URL.createObjectURL = (b) => { captured = b; return createURL(b); };
+  const $ = (id) => document.getElementById(id);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const until = async (cond) => { for (let i = 0; i < 20000 && !cond(); i++) await sleep(5); };
+  const setFiles = (input, files) => {
+    const dt = new DataTransfer();
+    for (const f of files) dt.items.add(f);
+    input.files = dt.files;
+    input.dispatchEvent(new Event("change"));
+  };
+  const finished = () => !$("recovery-result").hidden || $("recovery-message").className === "error";
+  const out = {};
+  (async () => {
+    await until(() => !$("challenge").disabled);
+    out.initialStatus = $("share-status").textContent;
+    setFiles($("kit-file"), [new File([b64(P.damaged)], "family.sckit")]);
+    out.unlockDisabledWithOneShare = $("unlock").disabled;
+
+    $("share-text").value = P.otherSetShare;
+    $("add-share-text").click();
+    out.otherSetMessage = $("recovery-message").textContent;
+
+    $("share-text").value = "SC1-ABCDE-FGHIJ";
+    $("add-share-text").click();
+    out.typoMessage = $("recovery-message").textContent;
+
+    setFiles($("share-files"), [new File([P.shareFile], "share-3.txt")]);
+    await until(() => $("share-status").textContent.includes("enough"));
+    out.afterAddStatus = $("share-status").textContent;
+    out.shareList = $("share-list").textContent;
+
+    $("unlock").click();
+    await until(finished);
+    out.damagedMessage = $("recovery-message").textContent;
+
+    setFiles($("kit-file"), [new File([b64(P.kit)], "family.sckit")]);
+    $("unlock").click();
+    await until(finished);
+    out.finalMessage = $("recovery-message").textContent;
+    out.files = [...$("file-list").children].map((li) => li.textContent);
+    out.downloadName = $("download").download;
+    if (captured) {
+      const digest = await crypto.subtle.digest("SHA-256", await captured.arrayBuffer());
+      out.zipSHA256 = [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, "0")).join("");
+    }
+  })().catch((e) => { out.exception = String(e); }).finally(() => {
+    const pre = document.createElement("pre");
+    pre.id = "test-results";
+    pre.textContent = JSON.stringify(out);
+    document.body.appendChild(pre);
+  });
+})();`
+
+// newSet makes a fresh k-of-n split and returns its shares and lock key.
+func newSet(t *testing.T, k, n int) ([]share.Share, []byte) {
+	t.Helper()
+	secret := make([]byte, 32)
+	rand.Read(secret)
+	var id [share.SetIDSize]byte
+	rand.Read(id[:])
+	parts, err := shamir.Split(secret, n, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shares []share.Share
+	for _, p := range parts {
+		s := share.Share{SetID: id, Epoch: 1, Threshold: byte(k), Total: byte(n), Index: p.X}
+		copy(s.Value[:], p.Y)
+		shares = append(shares, s)
+	}
+	lockKey, err := kit.LockKey(secret, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return shares, lockKey
+}
+
+// An heir, using only a holder page in a real browser, must be able to
+// unlock a kit and get back exactly the archive that was locked.
+func TestRecoveryInBrowser(t *testing.T) {
+	if testing.Short() {
+		t.Skip("browser test")
+	}
+	browser := findBrowser()
+	if browser == "" {
+		t.Skip("no Chrome or Edge found; set CHROME to its path")
+	}
+	shares, lockKey := newSet(t, 2, 3)
+	other, _ := newSet(t, 2, 3)
+
+	// Files generated from scratch, archived and locked as the CLI would.
+	src := t.TempDir()
+	random := make([]byte, 150_000)
+	rand.Read(random)
+	os.MkdirAll(filepath.Join(src, "letters"), 0o700)
+	os.WriteFile(filepath.Join(src, "letters", "letter.txt"), []byte("generated test letter\n"), 0o600)
+	os.WriteFile(filepath.Join(src, "data.bin"), random, 0o600)
+	var archive bytes.Buffer
+	if _, err := kit.WriteArchive(&archive, []string{filepath.Join(src, "letters"), filepath.Join(src, "data.bin")}); err != nil {
+		t.Fatal(err)
+	}
+	var kitBuf bytes.Buffer
+	w, err := kit.NewWriter(&kitBuf, lockKey, kit.Header{SetID: shares[0].SetID, Epoch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write(archive.Bytes())
+	w.Close()
+	damaged := bytes.Clone(kitBuf.Bytes())
+	damaged[len(damaged)-20] ^= 1
+
+	params, _ := json.Marshal(map[string]string{
+		"kit":           base64.StdEncoding.EncodeToString(kitBuf.Bytes()),
+		"damaged":       base64.StdEncoding.EncodeToString(damaged),
+		"otherSetShare": other[0].Text(),
+		"shareFile":     share.FormatFile(shares[2]),
+	})
+	doc := generateOrSkip(t, shares[1], fmt.Sprintf(recoveryHarness, params))
+
+	var got struct {
+		InitialStatus, OtherSetMessage, TypoMessage, AfterAddStatus, ShareList string
+		DamagedMessage, FinalMessage, DownloadName, ZipSHA256, Exception       string
+		UnlockDisabledWithOneShare                                             bool
+		Files                                                                  []string
+	}
+	runInBrowser(t, browser, doc, &got)
+	if got.Exception != "" {
+		t.Fatalf("harness failed: %s", got.Exception)
+	}
+
+	checks := []struct{ name, got, want string }{
+		{"initial status", got.InitialStatus, "1 of the 2 shares needed"},
+		{"other set", got.OtherSetMessage, "another set"},
+		{"typo", got.TypoMessage, "isn't a valid share"},
+		{"after adding share 3", got.AfterAddStatus, "enough to unlock"},
+		{"share list", got.ShareList, "Share 2 of 3 (this page)"},
+		{"share list", got.ShareList, "Share 3 of 3"},
+		{"damaged kit", got.DamagedMessage, "damaged"},
+		{"download name", got.DownloadName, "set-" + shares[0].SetLabel() + "-files.zip"},
+	}
+	for _, c := range checks {
+		if !strings.Contains(c.got, c.want) {
+			t.Errorf("%s: %q does not contain %q", c.name, c.got, c.want)
+		}
+	}
+	if !got.UnlockDisabledWithOneShare {
+		t.Error("unlock was enabled with only one share")
+	}
+	if got.FinalMessage != "" {
+		t.Errorf("unlocking the good kit showed %q", got.FinalMessage)
+	}
+	sum := sha256.Sum256(archive.Bytes())
+	if got.ZipSHA256 != hex.EncodeToString(sum[:]) {
+		t.Errorf("the page's zip has SHA-256 %q, the locked archive %x", got.ZipSHA256, sum)
+	}
+	files := strings.Join(got.Files, "\n")
+	for _, want := range []string{"letters/letter.txt", "data.bin (146.5 KB)"} {
+		if !strings.Contains(files, want) {
+			t.Errorf("file list %q lacks %q", files, want)
+		}
+	}
+}
+
 // The real page, in a real browser, must show exactly the codes the Go
 // code computes, and must reject mistyped numbers.
 func TestPageInBrowser(t *testing.T) {
@@ -184,43 +408,11 @@ func TestPageInBrowser(t *testing.T) {
 	list, _ := json.Marshal(all)
 	doc := generateOrSkip(t, s, fmt.Sprintf(harness, list))
 
-	dir, err := os.MkdirTemp("", "share-checkin-browser-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		// The browser may hold files briefly after exiting.
-		for i := 0; i < 10 && os.RemoveAll(dir) != nil; i++ {
-			time.Sleep(200 * time.Millisecond)
-		}
-	}()
-	path := filepath.Join(dir, "page.html")
-	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	pageURL := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(path), "/")}).String()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, browser,
-		"--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-		"--disable-extensions", "--disable-sync", "--user-data-dir="+filepath.Join(dir, "profile"),
-		"--virtual-time-budget=600000", "--dump-dom", pageURL)
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("browser failed: %v", err)
-	}
-	m := resultsRE.FindSubmatch(out)
-	if m == nil {
-		t.Fatalf("the page produced no results; did the engine start? DOM size %d bytes", len(out))
-	}
 	var got struct {
 		Title   string
 		Results []struct{ Challenge, Code, Message string }
 	}
-	if err := json.Unmarshal([]byte(html.UnescapeString(string(m[1]))), &got); err != nil {
-		t.Fatal(err)
-	}
+	runInBrowser(t, browser, doc, &got)
 	if !strings.Contains(got.Title, "set A0A1-A2A3") {
 		t.Errorf("title = %q", got.Title)
 	}

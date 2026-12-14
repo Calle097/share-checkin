@@ -189,8 +189,13 @@ func ParseFile(text string) (Share, error) {
 	return Share{}, fmt.Errorf("%w: no share (starting with %s-) found", ErrInvalid, TextPrefix)
 }
 
+// minEmbedded is the shortest run findEmbedded accepts. A real share's text
+// is 123 characters; shorter runs are things like a "SC1-…" placeholder.
+const minEmbedded = 100
+
 // findEmbedded returns the first "SC1-..." run of base32 characters and
-// dashes anywhere in text (such as a holder's HTML page), or "".
+// dashes, long enough to be a share, anywhere in text (such as a holder's
+// HTML page), or "".
 func findEmbedded(text string) string {
 	marker := TextPrefix + "-"
 	for i := 0; i+len(marker) <= len(text); i++ {
@@ -207,7 +212,9 @@ func findEmbedded(text string) string {
 		for end < len(text) && (text[end] == '-' || isBase32(text[end])) {
 			end++
 		}
-		return text[i:end]
+		if end-i >= minEmbedded {
+			return text[i:end]
+		}
 	}
 	return ""
 }

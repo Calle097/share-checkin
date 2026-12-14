@@ -152,7 +152,12 @@ func TestFileRoundTrip(t *testing.T) {
 	if got != s {
 		t.Fatal("file round trip changed the share")
 	}
-	page := `<html><body><main>...</main><div id="share" hidden>` + s.Text() + `</div></body></html>`
+	if n := len(s.Text()); n < minEmbedded {
+		t.Fatalf("share text is %d characters, below the %d findEmbedded needs", n, minEmbedded)
+	}
+	// The page has a "SC1-…" placeholder before the real share.
+	page := `<html><body><main><textarea placeholder="SC1-…"></textarea> SC1-ABCDE </main>` +
+		`<div id="share" hidden>` + s.Text() + `</div></body></html>`
 	if got, err := ParseFile(page); err != nil || got != s {
 		t.Errorf("share embedded in a page: %v", err)
 	}

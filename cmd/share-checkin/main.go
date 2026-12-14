@@ -22,6 +22,7 @@ import (
 	"share-checkin/kit"
 	"share-checkin/ledger"
 	"share-checkin/page"
+	"share-checkin/recovery"
 	"share-checkin/shamir"
 	"share-checkin/share"
 )
@@ -255,15 +256,7 @@ func rebuildSecret(files []string) ([]byte, share.Share, error) {
 	if k := int(shares[0].Threshold); len(shares) < k {
 		return nil, share.Share{}, fmt.Errorf("this set needs %d different shares; only %d given", k, len(shares))
 	}
-	parts := make([]shamir.Share, len(shares))
-	for i := range shares {
-		parts[i] = shamir.Share{X: shares[i].Index, Y: shares[i].Value[:]}
-	}
-	secret, err := shamir.Combine(parts)
-	if err != nil {
-		return nil, share.Share{}, err
-	}
-	return secret, shares[0], nil
+	return recovery.Secret(shares)
 }
 
 // checkAgainstLedger confirms a rebuilt secret against a ledger's fingerprint.
@@ -619,44 +612,25 @@ func cmdUnlock(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("%s already exists; choose a new folder", *out)
 	}
 
-	f, err := os.Open(*kitPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	locked, err := kit.Parse(f)
-	if err != nil {
-		return err
-	}
 	secret, first, err := rebuildSecret(fs.Args())
 	if err != nil {
 		return err
 	}
 	defer clear(secret)
-	if first.SetID != locked.Header.SetID || first.Epoch != locked.Header.Epoch {
-		return fmt.Errorf("the shares are for set %s (epoch %d), but the kit is for set %s (epoch %d)",
-			first.SetLabel(), first.Epoch, share.SetLabel(locked.Header.SetID), locked.Header.Epoch)
-	}
 	if *ledgerPath != "" {
 		if err := checkAgainstLedger(*ledgerPath, secret, first); err != nil {
 			return err
 		}
 	}
-	key, err := kit.UnlockKey(secret, first.SetID)
+	f, err := os.Open(*kitPath)
 	if err != nil {
 		return err
 	}
-	r, err := locked.Unlock(key)
+	defer f.Close()
+	// OpenKit verifies the whole kit before returning anything.
+	data, err := recovery.OpenKit(bufio.NewReader(f), secret, first)
 	if err != nil {
 		return err
-	}
-	// Read and verify everything before extracting anything.
-	data, err := io.ReadAll(io.LimitReader(r, kit.MaxPayloadSize+1))
-	if err != nil {
-		return err
-	}
-	if len(data) > kit.MaxPayloadSize {
-		return errors.New("the kit is larger than this proof of concept handles")
 	}
 	sum, err := kit.ExtractArchive(data, *out, kit.DefaultLimits)
 	clear(data)
