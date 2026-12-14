@@ -2,6 +2,8 @@
 
 What already exists, and why this project focuses on check-ins. Researched on **14 December 2026** from web searches and the projects' own documentation. Descriptions are as those projects state them; nothing here was audited or run. The search was broad but not exhaustive: Reddit, the Bitcoin forums and GitHub's code search could not be searched properly.
 
+**This project is independent.** The tools below were studied to find out what already exists, and so what would be worth exploring. share-checkin is not based on any of them, not derived from their code or design, and not affiliated with them. Its code was written from scratch on Go's standard library.
+
 ## 1. The emergency-kit idea is already covered
 
 The starting idea was a personal emergency kit: files locked with a random key, split K-of-N between people, recoverable offline. That exists.

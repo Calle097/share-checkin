@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"share-checkin/checkin"
@@ -104,6 +105,49 @@ type Holder struct {
 	Pending        *Pending   `json:"pending,omitempty"`
 	UsedChallenges []string   `json:"usedChallenges,omitempty"`
 	History        []Event    `json:"history,omitempty"`
+	// BundledKits lists the IDs of the kits included in the holder's most
+	// recent handover bundle.
+	BundledKits []string   `json:"bundledKits,omitempty"`
+	LastBundle  *time.Time `json:"lastBundle,omitempty"`
+}
+
+// RecordBundle notes that a handover bundle with the given kits was
+// prepared for a holder.
+func (l *Ledger) RecordBundle(index int, kitIDs []string, now time.Time) error {
+	h, err := l.Holder(index)
+	if err != nil {
+		return err
+	}
+	t := now.UTC()
+	h.BundledKits = append([]string(nil), kitIDs...)
+	h.LastBundle = &t
+	h.addEvent(now, fmt.Sprintf("handover bundle prepared with %d kit(s)", len(kitIDs)))
+	return nil
+}
+
+// CurrentKits returns the kits recorded for the current epoch.
+func (l *Ledger) CurrentKits() []KitRecord {
+	var out []KitRecord
+	for _, k := range l.Kits {
+		if k.Epoch == l.Epoch {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// MissingFromBundles lists, for each current kit, the holders whose latest
+// handover bundle doesn't include it.
+func (l *Ledger) MissingFromBundles() map[string][]int {
+	missing := map[string][]int{}
+	for _, k := range l.CurrentKits() {
+		for _, h := range l.Holders {
+			if !slices.Contains(h.BundledKits, k.ID) {
+				missing[k.ID] = append(missing[k.ID], h.Index)
+			}
+		}
+	}
+	return missing
 }
 
 // Pending is an issued, unanswered challenge.

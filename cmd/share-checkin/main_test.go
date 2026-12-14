@@ -546,6 +546,112 @@ func TestRebuildLedger(t *testing.T) {
 	}
 }
 
+func TestHandover(t *testing.T) {
+	setClock(t, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
+	base := t.TempDir()
+	dir := filepath.Join(base, "set")
+	mustCLI(t, "split", "-out", dir, "-labels", "Holder A,Holder B,Holder C")
+	useKey(t, dir)
+	ledgerPath := filepath.Join(dir, "ledger.json")
+	sharesDir := filepath.Join(dir, "shares")
+	src, files := makeFiles(t)
+	kitDir := filepath.Join(base, "kits")
+	os.MkdirAll(kitDir, 0o700)
+	kitA := filepath.Join(kitDir, "family.sckit")
+	kitB := filepath.Join(base, "family.sckit") // same name, different folder
+	mustCLI(t, "lock", "-ledger", ledgerPath, "-out", kitA, filepath.Join(src, "family"), filepath.Join(src, "single.txt"))
+	mustCLI(t, "lock", "-ledger", ledgerPath, "-out", kitB, filepath.Join(src, "single.txt"))
+
+	if s := mustCLI(t, "status", "-ledger", ledgerPath); !strings.Contains(s, "not yet in the handover bundles of holder(s) 1, 2, 3") {
+		t.Errorf("status before any handover:\n%s", s)
+	}
+
+	bundles := filepath.Join(base, "bundles")
+	out := mustCLI(t, "handover", "-ledger", ledgerPath, "-shares", sharesDir, "-out", bundles)
+	if !strings.Contains(out, "Prepared 3 handover bundle(s)") || !strings.Contains(out, "2 kit(s)") {
+		t.Fatalf("handover output:\n%s", out)
+	}
+	_, pagesBuilt := os.Stat(filepath.Join(sharesDir, "share-1.html"))
+	for i, label := range []string{"Holder-A", "Holder-B", "Holder-C"} {
+		n := strconv.Itoa(i + 1)
+		folder := filepath.Join(bundles, "holder-"+n+"-"+label)
+		same := func(a, b string) {
+			x, err1 := os.ReadFile(a)
+			y, err2 := os.ReadFile(b)
+			if err1 != nil || err2 != nil || !bytes.Equal(x, y) {
+				t.Errorf("%s differs from %s (%v, %v)", b, a, err1, err2)
+			}
+		}
+		same(shareFile(dir, i+1), filepath.Join(folder, "share-"+n+".txt"))
+		if pagesBuilt == nil {
+			same(filepath.Join(sharesDir, "share-"+n+".html"), filepath.Join(folder, "share-"+n+".html"))
+		}
+		same(kitA, filepath.Join(folder, "kits", "family.sckit"))
+		same(kitB, filepath.Join(folder, "kits", "family-2.sckit"))
+		note, _ := os.ReadFile(filepath.Join(folder, "READ-ME-FIRST.txt"))
+		for _, want := range []string{"You are holder " + n + " of 3", "Any 2 of the 3 holders", "family-2.sckit", "Recover the locked files"} {
+			if !strings.Contains(string(note), want) {
+				t.Errorf("holder %s's note lacks %q", n, want)
+			}
+		}
+	}
+	// What is in two bundles is enough to recover.
+	restored := filepath.Join(t.TempDir(), "r")
+	mustCLI(t, "unlock", "-kit", filepath.Join(bundles, "holder-1-Holder-A", "kits", "family.sckit"), "-out", restored,
+		filepath.Join(bundles, "holder-1-Holder-A", "share-1.txt"), filepath.Join(bundles, "holder-3-Holder-C", "share-3.txt"))
+	for name, want := range files {
+		if got, _ := os.ReadFile(filepath.Join(restored, filepath.FromSlash(name))); !bytes.Equal(got, want) {
+			t.Errorf("%s: wrong contents when recovering from the bundles", name)
+		}
+	}
+	if s := mustCLI(t, "status", "-ledger", ledgerPath); strings.Contains(s, "not yet in the handover bundles") {
+		t.Errorf("status after the handover still reports missing kits:\n%s", s)
+	}
+
+	// A new kit is missing from every bundle until holders get new ones.
+	kitC := filepath.Join(base, "c.sckit")
+	mustCLI(t, "lock", "-ledger", ledgerPath, "-out", kitC, filepath.Join(src, "single.txt"))
+	mustCLI(t, "handover", "-ledger", ledgerPath, "-shares", sharesDir, "-out", filepath.Join(base, "b2"), "-holders", "2")
+	if s := mustCLI(t, "status", "-ledger", ledgerPath); !strings.Contains(s, "c.sckit  current; not yet in the handover bundles of holder(s) 1, 3") {
+		t.Errorf("status after re-bundling holder 2:\n%s", s)
+	}
+
+	// A kit that has gone missing is reported, not silently dropped.
+	os.Remove(kitB)
+	if out := mustCLI(t, "handover", "-ledger", ledgerPath, "-shares", sharesDir, "-out", filepath.Join(base, "b3")); !strings.Contains(out, "NOT included (not found): "+kitB) {
+		t.Errorf("missing kit not reported:\n%s", out)
+	}
+
+	// Failures: existing folder, unknown holder, another set's shares, and
+	// old shares after a reshare.
+	other := filepath.Join(base, "other")
+	mustCLI(t, "split", "-out", other)
+	newDir := filepath.Join(base, "v2")
+	mustCLI(t, "reshare", "-ledger", ledgerPath, "-out", newDir, shareFile(dir, 1), shareFile(dir, 2))
+	failures := map[string][]string{
+		"folder exists":      {"-shares", filepath.Join(newDir, "shares"), "-out", bundles},
+		"unknown holder":     {"-shares", filepath.Join(newDir, "shares"), "-out", filepath.Join(base, "x1"), "-holders", "9"},
+		"other set":          {"-shares", filepath.Join(other, "shares"), "-out", filepath.Join(base, "x2")},
+		"old shares":         {"-shares", sharesDir, "-out", filepath.Join(base, "x3")},
+		"no shares in there": {"-shares", base, "-out", filepath.Join(base, "x4")},
+	}
+	for name, args := range failures {
+		args = append([]string{"handover", "-ledger", ledgerPath}, args...)
+		if _, errOut, code := cli(t, args...); code == 0 {
+			t.Errorf("%s: succeeded", name)
+		} else if name == "old shares" && !strings.Contains(errOut, "not holder 1's current share") {
+			t.Errorf("old shares: %s", errOut)
+		}
+	}
+	for _, x := range []string{"x1", "x2", "x3", "x4"} {
+		if _, err := os.Stat(filepath.Join(base, x)); err == nil {
+			t.Errorf("a failed handover left %s behind", x)
+		}
+	}
+	// The new version's shares work.
+	mustCLI(t, "handover", "-ledger", ledgerPath, "-shares", filepath.Join(newDir, "shares"), "-out", filepath.Join(base, "b4"))
+}
+
 // A reshare that fails must leave everything exactly as it was.
 func TestReshareChangesNothingOnFailure(t *testing.T) {
 	setClock(t, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))

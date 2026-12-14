@@ -3,6 +3,7 @@ package ledger
 import (
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -318,6 +319,32 @@ func TestRecordKit(t *testing.T) {
 	l.RecordKit("aa", `D:\moved\a.sckit`, 1, t0.Add(day))
 	if len(l.Kits) != 2 || l.Kits[0].Path != `D:\moved\a.sckit` || !l.Kits[0].Locked.Equal(t0) {
 		t.Fatalf("kits = %+v", l.Kits)
+	}
+}
+
+func TestBundles(t *testing.T) {
+	l, _, _ := fixture(t)
+	l.RecordKit("aa", "a.sckit", 1, t0)
+	l.RecordKit("old", "old.sckit", 0, t0) // a kit from an earlier epoch is not current
+	if got := l.MissingFromBundles(); len(got["aa"]) != 3 || len(got) != 1 {
+		t.Fatalf("before any bundle: %v", got)
+	}
+	if err := l.RecordBundle(2, []string{"aa"}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.MissingFromBundles(); fmt.Sprint(got["aa"]) != "[1 3]" {
+		t.Errorf("after bundling holder 2: %v", got)
+	}
+	l.RecordKit("bb", "b.sckit", 1, t0)
+	if got := l.MissingFromBundles(); len(got["bb"]) != 3 {
+		t.Errorf("a new kit should be missing from every bundle: %v", got)
+	}
+	if err := l.RecordBundle(9, nil, t0); !errors.Is(err, ErrUnknownHolder) {
+		t.Errorf("unknown holder: %v", err)
+	}
+	h, _ := l.Holder(2)
+	if h.LastBundle == nil || !h.LastBundle.Equal(t0) {
+		t.Error("bundle date not recorded")
 	}
 }
 

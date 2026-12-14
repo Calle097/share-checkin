@@ -1,6 +1,6 @@
 # share-checkin
 
-> **Proof of concept.** This is an experiment, not a product. It has not been audited, its file formats may change without notice, and it must not be used to protect real secrets.
+> **Proof of concept.** This is an experiment to explore one idea (serverless share check-ins), not a finished or supported product. It has not been audited, its file formats may change without notice, and it must not be used to protect real secrets. See [Status](#status-a-proof-of-concept) for what that means in practice.
 
 share-checkin splits a random key between people you trust (any *k* of *n* shares rebuild it). It then lets you check, every so often, that each person **still has a working share**:
 
@@ -27,25 +27,44 @@ Most tools do 1 and 2 on the day you set them up, then quietly decay. Point 3 is
 | Piece | What it is | Who has it |
 |---|---|---|
 | The key | Random, never stored whole. Split into *n* shares; any *k* rebuild it. | Nobody |
-| A holder's page | One offline HTML file (plus a printable backup) for check-ins and for recovery | Each holder |
+| A holder's page | One offline HTML file (plus a printable backup) for check-ins and for recovery. Handed over in a folder together with copies of the kits. | Each holder |
 | A kit | Your files, locked. Useless without *k* shares, so safe to store anywhere: cloud, USB, or a copy with each holder | Anywhere |
 | The ledger | Who holds what, check-in history and the public lock key. Needed for check-ins, locking and resharing, **not** for recovery. Stored **encrypted**. | You |
 | The ledger key | A small key file that opens the ledger. Keep it apart from the ledger. If either is lost, *k* shares rebuild the ledger. | You, elsewhere (USB stick, password manager) |
 
 **A split's life:**
 
-1. **Set up once:** split, hand out pages in person, check in at the handover, lock your files.
-2. **Over time:** lock new kits whenever you like (no shares needed), and check in yearly.
+1. **Set up once:** split, lock your files, then hand each holder a folder in person (their page, copies of the kits, and a plain-language note) and check in at the handover.
+2. **Over time:** lock new kits whenever you like (no shares needed), give holders updated folders, and check in yearly.
 3. **When something changes:** a lost page, a falling-out, a new person. Reshare with *k* holders: new pages, kits re-wrapped, old pages dead.
 4. **Recovery:** any holder's page plus *k − 1* other holders' pages and the kit gives back the files, in a browser, offline.
 
 ## Why
 
-Splitting a key with Shamir's secret sharing is a well-known way to back up something important without trusting any single person or place. Tools like [ReMemory](https://github.com/eljojo/rememory) already do this well.
+Splitting a key with Shamir's secret sharing is a well-known way to back up something important without trusting any single person or place, and several tools already do it.
 
 The weak spot is time. Over the years, people lose USB sticks, delete emails and forget where the paper went, and you only find out when someone tries to recover. Existing tools either don't check on holders at all, or check through a company's servers (see [docs/PRIOR-ART.md](docs/PRIOR-ART.md)).
 
-This project is a proof of concept for the missing piece: **serverless check-ins**.
+This project is a proof of concept for the missing piece: **serverless check-ins**. Everything else (splitting, locking, recovery, resharing) is built around it, so that the idea can be tried end to end.
+
+### Relation to other projects
+
+While researching, we looked at many existing tools, including [ReMemory](https://github.com/eljojo/rememory), which covers a similar "emergency kit" idea. **This project is independent:**
+- it isn't based on ReMemory or any other tool;
+- it isn't derived from their code or design;
+- it isn't affiliated with any of them.
+
+All the code here was written from scratch on Go's standard library. The research is summarised in [docs/PRIOR-ART.md](docs/PRIOR-ART.md).
+
+## Status: a proof of concept
+
+What "proof of concept" means here:
+- **Purpose:** to show that the idea works end to end and to explore its design and security trade-offs, not to be used.
+- **Not audited.** Nobody independent has reviewed the cryptography or the code.
+- **Formats will change.** Shares, kits and ledgers from one version may not open in the next.
+- **Rough edges are expected:** a command-line tool with minimal polish, files only kept in memory up to 256 MB, and no installer or releases.
+- **Tested** on Windows 11 with Go 1.27 and Chrome. Other systems should work but haven't been tried.
+- **Don't use it for anything real.** For real backups, use a mature, reviewed tool.
 
 ## How a check-in works
 
@@ -77,6 +96,7 @@ share-checkin combine   -ledger demo/ledger.json demo/shares/share-1.txt demo/sh
 share-checkin calendar  -ledger demo/ledger.json -out checkins.ics
 
 share-checkin lock      -ledger demo/ledger.json -out family.sckit some-folder some-file.pdf
+share-checkin handover  -ledger demo/ledger.json -shares demo/shares -out bundles
 share-checkin unlock    -kit family.sckit -out restored demo/shares/share-1.txt demo/shares/share-3.html
 
 share-checkin reshare   -ledger demo/ledger.json -out demo2 -remove 2 -add "Holder 4" \
@@ -107,6 +127,13 @@ In real use, each share would be handed to its holder in person and then deleted
 
 `lock` only reads the files you name and writes a new kit file; it never changes or deletes your originals. `unlock` checks the whole kit before extracting anything, and always extracts into a new folder. Shares can be the text files or the holders' HTML pages.
 
+**Handing over:** `handover` prepares one folder per holder, ready for a USB stick, containing:
+- their page and printable share;
+- a verified copy of every current kit;
+- `READ-ME-FIRST.txt`, a plain-language note for the holder and for whoever might one day need to recover.
+
+So whoever needs to recover always has the kits next to the pages. Before writing anything, it checks that each share is that holder's *current* one. The ledger remembers which kits each holder has, and `status` shows who is missing a newer kit.
+
 **Unlocking in a browser:** open any holder's page and expand **Recover the locked files**. Then:
 
 1. Choose the kit.
@@ -117,9 +144,9 @@ Nothing leaves the computer.
 
 **Resharing:** `reshare` takes *k* current shares and makes a brand-new key with the new holder list. It re-wraps every kit the ledger knows about (plus any you name with `-kit`), so the old shares stop opening them. It verifies everything first, and if anything is wrong it changes nothing. Copies of a kit made *before* the reshare still open with the old shares, so holders should destroy old pages and old kit copies. The tool says so, and shows each page's version number.
 
-## Status
+## What's built
 
-**Done: the Go core**
+**So far** (all at proof-of-concept level)
 
 - Shamir secret sharing over GF(2^8), written from scratch, with constant-time field arithmetic
 - Share format with a checksum and a typeable text form
@@ -154,12 +181,15 @@ Nothing leaves the computer.
   - clear errors for a missing, wrong or damaged key;
   - `encrypt-ledger` converts older plain ledgers.
 - **Rebuilding a lost ledger** from *k* shares: every holder's check key, the lock key and the fingerprint are recomputed, so holders' existing pages keep working.
+- **Handover bundles:**
+  - a folder per holder with their page, verified kit copies and a plain-language note;
+  - stale shares are refused;
+  - the ledger tracks which holders lack newer kits.
 
-**Next**
+**Possible next steps** (for exploring the idea further, not a commitment)
 
-- [ ] Handing every holder a copy of the kit together with their page
 - [ ] Optional email automation: send challenges and read the replies
-- [ ] Offering the check-in design to ReMemory
+- [ ] Sharing the check-in idea with existing split-key tools, if it is useful to them
 
 ## Tests
 
@@ -184,6 +214,11 @@ The tests check the code against outside references, not just against itself:
   - status rules and calendar output
   - the full flow end to end
 - **The holder page in a real browser:** a test opens a generated page in headless Chrome (or Edge), types challenges into it and presses the button. The page must show exactly the codes the Go code computes, and must reject mistyped numbers. If no browser is found, the test is skipped.
+- **Handover:**
+  - bundles hold byte-identical copies of the shares, pages and kits;
+  - what is in two bundles is enough to recover;
+  - a new kit shows as missing until holders get new bundles;
+  - stale or foreign shares are refused, and a missing kit is reported.
 - **Encrypted ledger:**
   - nothing private appears in the file;
   - a missing, wrong or damaged key and a tampered envelope are each caught.

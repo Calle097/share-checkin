@@ -1,6 +1,6 @@
 # share-checkin design
 
-> **Proof of concept.** This document describes an experiment. It has not been reviewed by a cryptographer, and the formats may change without notice.
+> **Proof of concept.** This document describes an experiment to explore one idea (serverless share check-ins), not a finished product. It has not been reviewed by a cryptographer, the formats may change incompatibly without notice, and nothing here should protect real secrets. The project is independent: it was designed from scratch, not based on any of the tools in [PRIOR-ART.md](PRIOR-ART.md).
 
 ## 1. The problem
 
@@ -291,6 +291,30 @@ Checking the shares:
 
 Like a reshare, a rebuild brings *k* shares together on one computer.
 
+### 6.12 Handing over pages with kit copies
+
+Recovery needs the kits as well as *k* shares, and someone has to know where the kits are. A kit is useless without *k* shares, so the simplest answer is to give **every holder a copy of every kit, together with their page**.
+
+```
+share-checkin handover -ledger ledger.json -shares <folder with share-N.txt/html> -out bundles [-holders 2,3]
+```
+
+**What's in each folder.** `handover` writes one folder per holder, such as `holder-2-Holder-B` (the label is added when it makes a safe name). It contains:
+- `share-N.html` and `share-N.txt`: the page and the printable share;
+- `kits/`: a copy of every kit of the current epoch that the ledger knows about. Each copy is verified by SHA-256 against the original, and same-named kits from different folders are kept apart;
+- `READ-ME-FIRST.txt`: a plain-language note for the holder and for whoever may one day recover. It covers what each file is, how to keep it safe, what a check-in is (and that it never asks for anything else), and the recovery steps, with this holder's set label, version, holder number and threshold filled in.
+
+**Checks first, all or nothing.**
+- Each holder's share, read from the text file or the page, must produce that holder's check key in the ledger, so a page from before a reshare, or from another set, can't end up in a bundle.
+- If anything fails, no bundle folder is left behind.
+- Recorded kits that can't be found are reported, not silently dropped.
+
+**Keeping bundles current.** The ledger records which kits each holder's latest bundle contains. When you lock a new kit, `status` lists the holders whose bundles lack it, and `-holders` prepares new bundles for just those holders. A reshare starts the record afresh, because new pages have to be handed over anyway.
+
+**Why folders, not kits inside the pages.** A page could carry the kits embedded in itself, but kits change, can be large, and there can be several. A folder keeps the page small and the kits as ordinary files, and needs no change to the page. Embedding small kits remains a possible refinement.
+
+The owner still decides how the bundle reaches the holder. The tool's rule is "in person", and the folder, which holds every holder's share, should be deleted from the owner's computer afterwards.
+
 ## 7. Security analysis
 
 ### 7.1 What a check-in proves
@@ -386,10 +410,18 @@ The code is checked against outside references, not only against itself:
   - round trips, and saving again stays encrypted;
   - a missing, wrong or damaged key, and a tampered set label or ciphertext, each give their own error;
   - a key-file typo check, and plain ledgers still loading and converting.
+- **Handover bundles:**
+  - shares, pages and kits are copied byte for byte (kit files with the same name are kept apart);
+  - recovery works from what two bundles contain;
+  - a new kit is reported as missing until those holders get new bundles;
+  - stale shares from before a reshare, another set's shares, unknown holders and an existing output folder are refused, with nothing left behind;
+  - a missing kit is reported.
 - **Rebuilding a lost ledger:** from shares 1 and 3 of a 2-of-4 set, holders 2 and 4 then pass check-ins with their untouched pages. `combine` confirms the fingerprint, and a kit locked with the rebuilt ledger opens with the original shares. Another set's shares and an inconsistent extra share are refused.
 - **Recovery logic and names:** every combination of shares; mixed sets, epochs and duplicates; another set's kit. A table of portable and non-portable file names, and archive checks that reject such names on every system, not just the one running the tests.
 
-## 9. Not built yet
+## 9. Possible next steps
+
+These would extend the experiment. They are not a commitment.
 
 1. **Email automation (optional):** the tool sends challenge emails and reads replies by itself (SMTP is in Go's standard library; IMAP is not). Points to design:
    - Your email account and its login become part of the setup.
@@ -397,8 +429,7 @@ The code is checked against outside references, not only against itself:
    - Automation must not weaken the "digits only, no links" habit.
    - An alternative is a "mailbox" relay that only passes challenges and codes, holds no secrets, and can disappear without losing anything.
 2. **Signed kits:** sign kits with an owner key (ML-DSA) so heirs can tell a kit really came from the owner.
-3. **Handing over kits with pages:** give every holder a copy of the kit together with their page, so heirs always know where it is. This is safe, because a kit needs *k* shares.
-4. **Offering the check-in to ReMemory,** an existing open-source tool that already covers the rest of the emergency-kit idea.
+3. **Sharing the check-in idea** with existing split-key tools, if it is useful to them. This project is a standalone exploration and doesn't depend on any of them.
 
 ## 10. Open questions
 

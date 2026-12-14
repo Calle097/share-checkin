@@ -55,6 +55,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		"lock":      cmdLock,
 		"unlock":    cmdUnlock,
 		"reshare":   cmdReshare,
+		"handover":  cmdHandover,
 
 		"encrypt-ledger": cmdEncryptLedger,
 		"rebuild-ledger": cmdRebuildLedger,
@@ -88,6 +89,8 @@ Usage: share-checkin <command> [flags]
 Owner commands:
   split      Split a new random key into shares and create the ledger
   lock       Lock files and folders into an encrypted kit (no shares needed)
+  handover   Prepare a folder per holder: their page, copies of the kits, and a
+             plain-language note, to hand over in person
   challenge  Start a check-in with a holder
   verify     Check the code a holder read back
   status     Show who has checked in recently
@@ -763,10 +766,17 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 
 	if len(l.Kits) > 0 {
 		fmt.Fprintf(stdout, "\nKits (%d):\n", len(l.Kits))
+		missing := l.MissingFromBundles()
 		for _, k := range l.Kits {
 			state := "current"
 			if k.Epoch != l.Epoch {
 				state = fmt.Sprintf("still on epoch %d: the old shares open it; delete it or lock its files again", k.Epoch)
+			} else if ids := missing[k.ID]; len(ids) > 0 {
+				nums := make([]string, len(ids))
+				for i, id := range ids {
+					nums[i] = strconv.Itoa(id)
+				}
+				state += "; not yet in the handover bundles of holder(s) " + strings.Join(nums, ", ")
 			}
 			if _, err := os.Stat(k.Path); err != nil {
 				state += " (not found at this path)"
