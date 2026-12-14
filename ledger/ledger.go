@@ -23,8 +23,8 @@ import (
 const (
 	// FormatName identifies ledger files.
 	FormatName = "share-checkin-ledger"
-	// FormatVersion is the ledger file version.
-	FormatVersion = 1
+	// FormatVersion is the ledger file version. Version 2 added the lock key.
+	FormatVersion = 2
 	// MaxAttempts is how many wrong codes a challenge allows before it is
 	// burned and the holder is marked as failed.
 	MaxAttempts = 3
@@ -58,6 +58,7 @@ type Ledger struct {
 	Total        int       `json:"total"`
 	IntervalDays int       `json:"intervalDays"`
 	SecretCheck  string    `json:"secretFingerprint"`
+	LockKey      string    `json:"lockKey"` // public; lets anyone with the ledger lock files for this set
 	Created      time.Time `json:"created"`
 	Holders      []*Holder `json:"holders"`
 }
@@ -89,8 +90,9 @@ type Event struct {
 
 // New creates a ledger for a fresh split. keys[i] and labels[i] belong to
 // the holder of share i+1. Empty labels become "Holder 1", "Holder 2", ...
+// lockKey is the public key that kits for this set are locked with.
 func New(setID [share.SetIDSize]byte, epoch uint32, threshold int, keys []checkin.Key,
-	labels []string, secretFingerprint []byte, intervalDays int, now time.Time) (*Ledger, error) {
+	labels []string, secretFingerprint, lockKey []byte, intervalDays int, now time.Time) (*Ledger, error) {
 	if len(labels) != 0 && len(labels) != len(keys) {
 		return nil, fmt.Errorf("ledger: %d labels for %d holders", len(labels), len(keys))
 	}
@@ -106,6 +108,7 @@ func New(setID [share.SetIDSize]byte, epoch uint32, threshold int, keys []checki
 		Total:        len(keys),
 		IntervalDays: intervalDays,
 		SecretCheck:  hex.EncodeToString(secretFingerprint),
+		LockKey:      hex.EncodeToString(lockKey),
 		Created:      now.UTC(),
 	}
 	for i, k := range keys {
@@ -124,6 +127,20 @@ func New(setID [share.SetIDSize]byte, epoch uint32, threshold int, keys []checki
 		return nil, err
 	}
 	return l, nil
+}
+
+// LockKeyBytes returns the stored public lock key.
+func (l *Ledger) LockKeyBytes() ([]byte, error) {
+	b, err := hex.DecodeString(l.LockKey)
+	if err != nil || len(b) == 0 {
+		return nil, fmt.Errorf("%w: bad lock key", ErrInvalid)
+	}
+	return b, nil
+}
+
+// SetIDBytes returns the set ID.
+func (l *Ledger) SetIDBytes() ([share.SetIDSize]byte, error) {
+	return l.setID()
 }
 
 // SetLabel returns the short set label people compare, such as "3F9A-1C2E".
@@ -369,8 +386,14 @@ func (l *Ledger) validate() error {
 	if l.Format != FormatName {
 		return fmt.Errorf("%w: not a share-checkin ledger", ErrInvalid)
 	}
+	if l.Version == 1 {
+		return fmt.Errorf("%w: made by an earlier version of this proof of concept (no lock key); split again", ErrInvalid)
+	}
 	if l.Version != FormatVersion {
 		return fmt.Errorf("%w: unsupported version %d", ErrInvalid, l.Version)
+	}
+	if _, err := l.LockKeyBytes(); err != nil {
+		return err
 	}
 	if _, err := l.setID(); err != nil {
 		return err

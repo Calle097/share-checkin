@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"share-checkin/checkin"
+	"share-checkin/kit"
 	"share-checkin/shamir"
 	"share-checkin/share"
 )
@@ -46,7 +47,11 @@ func fixture(t *testing.T) (*Ledger, []share.Share, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, err := New(id, 1, 2, keys, []string{"Holder 1", "", "Holder 3"}, fp, 365, t0)
+	lockKey, err := kit.LockKey(secret, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := New(id, 1, 2, keys, []string{"Holder 1", "", "Holder 3"}, fp, lockKey, 365, t0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,6 +280,8 @@ func TestLoadRejectsBadLedgers(t *testing.T) {
 		"bad set ID":    strings.Replace(string(data), l.SetID, "zz", 1),
 		"bad check key": strings.Replace(string(data), l.Holders[0].CheckKey, "abcd", 1),
 		"wrong total":   strings.Replace(string(data), `"total": 3`, `"total": 4`, 1),
+		"old version":   strings.Replace(string(data), `"version": 2`, `"version": 1`, 1),
+		"no lock key":   strings.Replace(string(data), l.LockKey, "", 1),
 	}
 	for name, content := range cases {
 		path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-")+".json")
@@ -289,14 +296,18 @@ func TestNewRejectsBadInput(t *testing.T) {
 	var id [share.SetIDSize]byte
 	keys := make([]checkin.Key, 3)
 	fp := make([]byte, checkin.FingerprintSize)
-	if _, err := New(id, 1, 2, keys, []string{"only one"}, fp, 365, t0); err == nil {
+	lk := []byte{1, 2, 3}
+	if _, err := New(id, 1, 2, keys, []string{"only one"}, fp, lk, 365, t0); err == nil {
 		t.Error("label count mismatch accepted")
 	}
-	if _, err := New(id, 1, 2, keys, nil, fp, 0, t0); err == nil {
+	if _, err := New(id, 1, 2, keys, nil, fp, lk, 0, t0); err == nil {
 		t.Error("zero interval accepted")
 	}
-	if _, err := New(id, 1, 4, keys, nil, fp, 365, t0); err == nil {
+	if _, err := New(id, 1, 4, keys, nil, fp, lk, 365, t0); err == nil {
 		t.Error("threshold above total accepted")
+	}
+	if _, err := New(id, 1, 2, keys, nil, fp, nil, 365, t0); err == nil {
+		t.Error("missing lock key accepted")
 	}
 }
 
@@ -320,7 +331,7 @@ func TestCalendar(t *testing.T) {
 	if !strings.Contains(ics, "DTSTART;VALUE=DATE:20271214") || strings.Count(ics, "DTSTART;VALUE=DATE:20261214") != 2 {
 		t.Errorf("unexpected dates in:\n%s", ics)
 	}
-	for _, line := range strings.Split(strings.TrimSuffix(ics, "\r\n"), "\r\n") {
+	for line := range strings.SplitSeq(strings.TrimSuffix(ics, "\r\n"), "\r\n") {
 		if len(line) > 75 {
 			t.Errorf("line longer than 75 bytes: %q", line)
 		}
@@ -336,7 +347,7 @@ func TestFoldKeepsCharactersWhole(t *testing.T) {
 	if strings.ReplaceAll(folded, "\r\n ", "") != long {
 		t.Fatal("unfolding does not give back the original line")
 	}
-	for _, part := range strings.Split(folded, "\r\n") {
+	for part := range strings.SplitSeq(folded, "\r\n") {
 		if len(part) > 75 {
 			t.Errorf("part of %d bytes", len(part))
 		}

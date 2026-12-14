@@ -10,6 +10,8 @@ share-checkin splits a random key between people you trust (any *k* of *n* share
 
 A check-in takes a minute. You give the holder a 10-digit number, their share turns it into a 6-digit code, and they read the code back.
 
+It also locks files with the split key. **Locking needs no shares,** only the public lock key in your ledger. **Unlocking needs any *k* shares.** The encryption is post-quantum: a hybrid of ML-KEM-768 and X25519.
+
 ## Why
 
 Splitting a key with Shamir's secret sharing is a well-known way to back up something important without trusting any single person or place. Tools like [ReMemory](https://github.com/eljojo/rememory) already do this well.
@@ -45,6 +47,9 @@ share-checkin verify    -ledger demo/ledger.json -holder 2 -code 674623
 share-checkin status    -ledger demo/ledger.json
 share-checkin combine   -ledger demo/ledger.json demo/shares/share-1.txt demo/shares/share-3.txt
 share-checkin calendar  -ledger demo/ledger.json -out checkins.ics
+
+share-checkin lock      -ledger demo/ledger.json -out family.sckit some-folder some-file.pdf
+share-checkin unlock    -kit family.sckit -out restored demo/shares/share-1.txt demo/shares/share-3.html
 ```
 
 (Use the number and code your own run prints.) `split` writes, for each holder, `share-N.html` (their check-in page) and `share-N.txt` (a printable backup). Open `demo/shares/share-2.html` in a browser to see what a holder sees.
@@ -65,6 +70,8 @@ Run check-ins now. If too few holders can pass, reshare before more shares are l
 
 In real use, each share would be handed to its holder in person and then deleted from your computer. The demo keeps them together so you can play every role.
 
+`lock` only reads the files you name and writes a new kit file; it never changes or deletes your originals. `unlock` checks the whole kit before extracting anything, and always extracts into a new folder. Shares can be the text files or the holders' HTML pages.
+
 ## Status
 
 **Done: the Go core**
@@ -81,10 +88,15 @@ In real use, each share would be handed to its holder in person and then deleted
   - The check-in runs the same Go code, compiled to WebAssembly, so the cryptography exists only once.
   - The page's JavaScript only handles input and output.
   - A strict Content-Security-Policy blocks all network access.
+- **Locking files:**
+  - kits locked to a post-quantum hybrid public key (HPKE with ML-KEM-768 + X25519), so no shares are needed to lock;
+  - a fresh key per kit and chunked AES-256-GCM that detects any change, reordering or truncation;
+  - unlocking with any *k* shares;
+  - extraction that refuses hostile archives.
 
 **Next**
 
-- [ ] Encrypting real files with the split key, and recovering them from the page
+- [ ] Unlocking from the holder page (choose the kit and the other holders' pages, then download the files)
 - [ ] Revoking and resharing (a new key epoch)
 - [ ] Encrypting the ledger
 - [ ] Optional email automation: send challenges and read the replies
@@ -114,11 +126,23 @@ The tests check the code against outside references, not just against itself:
   - the full flow end to end
 - **The holder page in a real browser:** a test opens a generated page in headless Chrome (or Edge), types challenges into it and presses the button. The page must show exactly the codes the Go code computes, and must reject mistyped numbers. If no browser is found, the test is skipped.
 - **Page lockdown:** every inline script and style must be allowed by hash, and nothing may load from outside.
+- **Kits:**
+  - round trips at awkward sizes;
+  - every header byte changed in turn;
+  - chunks changed, swapped, truncated or extended;
+  - wrong keys;
+  - hostile archives (path escapes, links, oversized contents);
+  - checks that locking leaves the original files untouched.
+
+  All test files are generated from scratch.
 - **Fuzzing** of splitting, combining and share parsing.
 
 ## Security notes
 
-- **Symmetric crypto only.** SHA-256, HMAC and HKDF, plus Shamir sharing, which is secure without assumptions about computing power. Nothing depends on maths quantum computers are expected to break.
+- **Post-quantum design.**
+  - Check-ins use only SHA-256, HMAC and HKDF, plus Shamir sharing, which is secure without assumptions about computing power.
+  - Kits use a hybrid KEM (ML-KEM-768 + X25519) that stays secure as long as either half does.
+- **Anyone with the lock key can make a kit,** so unlock treats kit contents as untrusted. Signing kits is a possible later step.
 - **The key is always 256 random bits,** never a password. The check keys are safe to store only because of this.
 - **A stolen ledger** reveals who the holders are and lets the thief fake passing check-ins, but not recover any share. Keep it private. Encrypting it is planned.
 - **The biggest real-world risk is phishing:** a scammer posing as you and sending holders a fake page. The rules built into the messages and share files (only ever read back a code; no links or files; pages handed over in person) are explained in [the design](docs/DESIGN.md#75-phishing-the-main-risk).

@@ -152,6 +152,10 @@ func TestFileRoundTrip(t *testing.T) {
 	if got != s {
 		t.Fatal("file round trip changed the share")
 	}
+	page := `<html><body><main>...</main><div id="share" hidden>` + s.Text() + `</div></body></html>`
+	if got, err := ParseFile(page); err != nil || got != s {
+		t.Errorf("share embedded in a page: %v", err)
+	}
 	if _, err := ParseFile("no share in here"); !errors.Is(err, ErrInvalid) {
 		t.Errorf("file without a share: error = %v, want ErrInvalid", err)
 	}

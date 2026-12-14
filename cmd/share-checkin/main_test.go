@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -123,7 +126,7 @@ func TestWrongCodesAreCountedAcrossRuns(t *testing.T) {
 
 	// Each verify is a separate run, so the attempt count must be saved.
 	var last string
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		last = mustCLI(t, "verify", "-ledger", ledgerPath, "-holder", "2", "-code", wrong)
 	}
 	if !strings.Contains(last, "Failed: Holder B") {
@@ -177,6 +180,113 @@ func TestHolderPages(t *testing.T) {
 	b, _ := os.ReadFile(rebuilt)
 	if !bytes.Equal(a, b) {
 		t.Error("the page command made a different page from the same share")
+	}
+}
+
+// makeFiles generates test files from scratch.
+func makeFiles(t *testing.T) (string, map[string][]byte) {
+	t.Helper()
+	root := t.TempDir()
+	random := make([]byte, 300_000)
+	rand.Read(random)
+	files := map[string][]byte{
+		"family/letter.txt":     []byte("If you are reading this, the scans are in the scans folder.\n"),
+		"family/scans/scan.bin": random,
+		"single.txt":            []byte("a file locked on its own"),
+	}
+	for name, data := range files {
+		p := filepath.Join(root, filepath.FromSlash(name))
+		os.MkdirAll(filepath.Dir(p), 0o700)
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root, files
+}
+
+func fileHashes(t *testing.T, root string) map[string][32]byte {
+	t.Helper()
+	out := map[string][32]byte{}
+	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			data, _ := os.ReadFile(p)
+			out[p] = sha256.Sum256(data)
+		}
+		return err
+	})
+	return out
+}
+
+func TestLockAndUnlock(t *testing.T) {
+	setClock(t, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
+	dir := filepath.Join(t.TempDir(), "kit")
+	mustCLI(t, "split", "-out", dir)
+	ledgerPath := filepath.Join(dir, "ledger.json")
+	sharesDir := filepath.Join(dir, "shares")
+
+	src, files := makeFiles(t)
+	before := fileHashes(t, src)
+	kitPath := filepath.Join(t.TempDir(), "family.sckit")
+	out := mustCLI(t, "lock", "-ledger", ledgerPath, "-out", kitPath,
+		filepath.Join(src, "family"), filepath.Join(src, "single.txt"))
+	if !strings.Contains(out, "Locked 3 files") || !strings.Contains(out, "original files were not changed") {
+		t.Fatalf("lock output:\n%s", out)
+	}
+	after := fileHashes(t, src)
+	if len(after) != len(before) {
+		t.Fatal("files appeared or disappeared in the source folder")
+	}
+	for p, h := range before {
+		if after[p] != h {
+			t.Errorf("%s changed during locking", p)
+		}
+	}
+
+	// Unlock with share 1's text file and share 3's page (or text file if
+	// the pages were not built).
+	share3 := filepath.Join(sharesDir, "share-3.html")
+	if _, err := os.Stat(share3); err != nil {
+		share3 = filepath.Join(sharesDir, "share-3.txt")
+	}
+	restored := filepath.Join(t.TempDir(), "restored")
+	out = mustCLI(t, "unlock", "-kit", kitPath, "-out", restored, "-ledger", ledgerPath,
+		filepath.Join(sharesDir, "share-1.txt"), share3)
+	if !strings.Contains(out, "Unlocked 3 files") {
+		t.Fatalf("unlock output:\n%s", out)
+	}
+	for name, data := range files {
+		got, err := os.ReadFile(filepath.Join(restored, filepath.FromSlash(name)))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if !bytes.Equal(got, data) {
+			t.Errorf("%s: contents differ after unlocking", name)
+		}
+	}
+
+	// Failures.
+	other := filepath.Join(t.TempDir(), "other")
+	mustCLI(t, "split", "-out", other)
+	share := func(d string, i int) string {
+		return filepath.Join(d, "shares", "share-"+string(rune('0'+i))+".txt")
+	}
+	fresh := func() string { return filepath.Join(t.TempDir(), "out") }
+	failures := map[string][]string{
+		"kit exists":         {"lock", "-ledger", ledgerPath, "-out", kitPath, src},
+		"nothing to lock":    {"lock", "-ledger", ledgerPath, "-out", filepath.Join(t.TempDir(), "k.sckit")},
+		"one share":          {"unlock", "-kit", kitPath, "-out", fresh(), share(dir, 1)},
+		"same share twice":   {"unlock", "-kit", kitPath, "-out", fresh(), share(dir, 1), share(dir, 1)},
+		"other set's shares": {"unlock", "-kit", kitPath, "-out", fresh(), share(other, 1), share(other, 2)},
+		"output exists":      {"unlock", "-kit", kitPath, "-out", restored, share(dir, 1), share(dir, 2)},
+		"not a kit":          {"unlock", "-kit", ledgerPath, "-out", fresh(), share(dir, 1), share(dir, 2)},
+	}
+	for name, args := range failures {
+		if _, errOut, code := cli(t, args...); code == 0 {
+			t.Errorf("%s: succeeded, want an error", name)
+		} else if errOut == "" {
+			t.Errorf("%s: no error message", name)
+		}
 	}
 }
 

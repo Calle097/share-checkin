@@ -15,7 +15,9 @@ The weak spot is time. A split meant to last for years quietly decays: people lo
 - without rebuilding the key,
 - in a way a non-technical holder can do in a minute.
 
-**Non-goals for this proof of concept:** encrypting real files, and revoking or resharing. These are listed in section 9.
+To make the split useful, it also **locks files**: anyone with the owner's ledger can lock files into an encrypted *kit* without gathering any shares, and any *k* shares can unlock it (section 6.8).
+
+**Not in this proof of concept yet:** unlocking from the holder page, and revoking or resharing. These are listed in section 9.
 
 ## 2. Roles
 
@@ -24,7 +26,7 @@ The weak spot is time. A split meant to last for years quietly decays: people lo
 
 ## 3. The secret
 
-The secret is always **256 random bits from `crypto/rand`**, never chosen by a person. In a full tool it would be the key that encrypts the real files.
+The secret is always **256 random bits from `crypto/rand`**, never chosen by a person. The key pair that locks and unlocks kits is derived from it (section 6.8).
 
 This matters for security: the check keys and the fingerprint (below) are one-way hashes. They are safe to store only because nobody can guess a random 256-bit value (see section 7.2).
 
@@ -161,6 +163,56 @@ Mistyped numbers are caught by the check digit and get a plain-language message.
 
 **Building.** `go generate ./page` builds the engine and copies the loader into `page/assets/`, where they are embedded into the command-line tool. These generated files are not committed. Without them, `split` writes only the text files and says how to add the pages.
 
+### 6.8 Locking files into a kit
+
+**Keys.** The split secret also determines a key pair for HPKE (RFC 9180):
+
+```
+unlock key = KEM.DeriveKeyPair( HKDF-SHA256(IKM = secret, salt = set ID,
+                                            info = "share-checkin v1 kem-ikm", L = 32) )
+lock key   = the public half, stored in the ledger
+```
+
+The suite is the hybrid **ML-KEM-768 + X25519** KEM (`MLKEM768X25519` in Go's `crypto/hpke`, the construction also known as X-Wing), HKDF-SHA256 and AES-256-GCM. A hybrid KEM stays secure as long as *either* ML-KEM or X25519 does: a quantum computer that breaks X25519 still faces ML-KEM, and an unexpected weakness in the newer ML-KEM is still covered by X25519.
+
+**Locking needs no shares.** `lock` only uses the public lock key from the ledger. **Unlocking needs the secret,** rebuilt from *k* shares.
+
+**Kit format** (integers big-endian):
+
+| Field | Size | Notes |
+|---|---|---|
+| magic | 5 | ASCII `SCKIT` |
+| version | 1 | `0x01` |
+| set ID | 16 | which split can open it |
+| epoch | 4 | |
+| KEM, KDF, AEAD IDs | 2 + 2 + 2 | the HPKE suite; anything else is refused |
+| chunk size | 4 | 65,536 in version 1 |
+| salt | 16 | random, for the payload key |
+| enc length, enc | 2 + 1,120 | HPKE encapsulated key |
+| wrapped key length, wrapped key | 2 + 48 | the data key, sealed with HPKE |
+| chunks | … | the encrypted archive |
+
+- **Data key:** each kit gets a fresh random 256-bit data key. It is sealed with HPKE (`info = "share-checkin v1 kit"`), with every header byte up to and including `enc` as additional data. Changing any of those bytes stops the kit from opening, and this is tested for every byte. Because the files are encrypted under a data key rather than directly under the lock key, a future reshare can re-wrap the 48-byte key without re-encrypting the files.
+- **Payload:** the payload key is `HKDF-SHA256(data key, salt, "share-checkin v1 payload")`. The archive is split into 64 KiB chunks, each sealed with AES-256-GCM using the nonce `11-byte chunk counter || final flag`. This is the STREAM construction, as used by age and Tink. Reordering, removing, duplicating or truncating chunks is detected, including truncation exactly at a chunk boundary.
+- **Archive:** the files are a zip archive (Deflate), with names relative to each locked file or folder and modification times kept. Empty folders are not stored.
+
+**Safety rules in the tool:**
+
+- `lock` only reads its inputs and writes a new kit file through a temporary file that is renamed at the end. It never overwrites, and it never changes or deletes the originals.
+- `unlock` decrypts and verifies the **whole** kit before extracting anything. It then extracts into a **new** folder, through a temporary folder that is renamed only on success.
+- Shares for unlocking can be the text files or the holders' HTML pages.
+
+**Hostile kits.** Anyone who has the lock key can make a kit, so a kit's contents are not proof that the owner made it, just as with age. Extraction therefore treats archives as untrusted:
+
+- names that could escape the folder are refused: `..`, absolute paths, drive letters, and Windows device names and alternate data streams;
+- symbolic links are refused;
+- files are created only if they don't already exist;
+- total size and entry count are capped, measured on the actual bytes written rather than the archive's own claims.
+
+Signing kits with the owner's key (ML-DSA, now in Go's standard library) would add proof of origin; that is a possible later step.
+
+**Size limit.** Unlocking keeps the archive in memory, so this proof of concept caps a kit at 256 MB of files.
+
 ## 7. Security analysis
 
 ### 7.1 What a check-in proves
@@ -185,7 +237,11 @@ The thief gets the holder list, their labels, and the check keys.
 
 ### 7.4 Post-quantum
 
-Only SHA-256, HMAC-SHA256 and HKDF-SHA256 are used, plus Shamir sharing, which is information-theoretically secure. Nothing relies on the public-key maths that quantum computers are expected to break.
+Check-ins use only SHA-256, HMAC-SHA256 and HKDF-SHA256, plus Shamir sharing, which is information-theoretically secure.
+
+Kits use the hybrid ML-KEM-768 + X25519 KEM (section 6.8). Its X25519 half is the kind of public-key maths a quantum computer could break, but the ML-KEM half is designed to resist it, and the hybrid holds as long as either half does.
+
+The public lock key is a one-way function of the secret, like the check keys and the fingerprint (section 7.2). Breaking its X25519 half would reveal only an X25519 private key derived from the secret through a hash, not the secret.
 
 ### 7.5 Phishing: the main risk
 
@@ -215,11 +271,21 @@ The code is checked against outside references, not only against itself:
 - Share format: every single-bit flip and every one-character typo is rejected.
 - Truncation against the RFC 4226 test values; a hand-written HKDF against RFC 5869 test case 1, which then recomputes the check key and answer from this document.
 - Ledger rules, the command-line flow end to end, and fuzzing of splitting, combining and share parsing.
+- **Kits:**
+  - round trips at awkward sizes (empty, 1 byte, one byte under and over a chunk, exact multiples), with large and tiny writes;
+  - every header byte changed one at a time;
+  - chunks changed, swapped, cut at and inside chunk boundaries, or extended;
+  - wrong keys;
+  - archives with hostile names, links, and contents over the limits, with checks that nothing is written outside the output folder and no partial output is left;
+  - inputs confirmed unchanged after locking;
+  - the full `split`, `lock`, `unlock` flow using a text share plus a holder page.
+
+  All test files are generated from scratch.
 - **The holder page in a real browser.** The test opens a generated page in headless Chrome (or Edge), types challenges into it, and presses the button. The codes it shows must equal the Go codes, and mistyped or short numbers must produce the right messages. Separate tests check that every inline script and style is allowed by hash and that the page loads nothing from outside.
 
 ## 9. Not built yet
 
-1. **Real files:** encrypt files with the split key and recover them from the page.
+1. **Unlocking from the page:** the holder page gains a recovery mode. It would take the kit file and the other holders' pages or share texts, verify everything, and offer the files as a zip download. The engine already contains the code it needs.
 2. **Revoking and resharing:** a new random key for a new epoch, new shares, and old shares retired. Stored files' keys are re-wrapped, not re-encrypted. Old copies made before a reshare still open with old shares, and the tool must say so.
 3. **Encrypted ledger.**
 4. **Email automation (optional):** the tool sends challenge emails and reads replies by itself (SMTP is in Go's standard library; IMAP is not). Points to design:

@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/rand"
 	"errors"
 	"flag"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"share-checkin/checkin"
+	"share-checkin/kit"
 	"share-checkin/ledger"
 	"share-checkin/page"
 	"share-checkin/shamir"
@@ -47,6 +49,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		"status":    cmdStatus,
 		"calendar":  cmdCalendar,
 		"page":      cmdPage,
+		"lock":      cmdLock,
+		"unlock":    cmdUnlock,
 	}
 	name := args[0]
 	if name == "help" || name == "-h" || name == "--help" {
@@ -76,6 +80,7 @@ Usage: share-checkin <command> [flags]
 
 Owner commands:
   split      Split a new random key into shares and create the ledger
+  lock       Lock files and folders into an encrypted kit (no shares needed)
   challenge  Start a check-in with a holder
   verify     Check the code a holder read back
   status     Show who has checked in recently
@@ -83,8 +88,9 @@ Owner commands:
   combine    Rebuild the key from shares and confirm it against the ledger
   page       Make a holder's offline check-in page from their share file
 
-Holder command (the same thing the holder's page does):
-  answer     Turn a challenge into a check-in code, using your share
+Holder commands:
+  answer     Turn a challenge into a check-in code (what the check-in page does)
+  unlock     Open a kit with enough shares and extract its files
 
 Run "share-checkin <command> -h" for a command's flags.
 `)
@@ -177,7 +183,11 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	l, err := ledger.New(setID, 1, *k, keys, labelList, fp, *interval, now())
+	lockKey, err := kit.LockKey(secret, setID)
+	if err != nil {
+		return err
+	}
+	l, err := ledger.New(setID, 1, *k, keys, labelList, fp, lockKey, *interval, now())
 	if err != nil {
 		return err
 	}
@@ -219,30 +229,31 @@ func readShare(path string) (share.Share, error) {
 	return s, nil
 }
 
-func cmdCombine(args []string, stdout, stderr io.Writer) error {
-	fs := newFlags("combine", stderr)
-	ledgerPath := fs.String("ledger", "", "ledger to confirm the rebuilt key against (optional)")
-	show := fs.Bool("show-key", false, "print the rebuilt key (for testing only)")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	files := fs.Args()
+// rebuildSecret reads share files (text files or holder pages), checks that
+// they belong together and are enough, and rebuilds the secret. It returns
+// the first share for its set ID and epoch.
+func rebuildSecret(files []string) ([]byte, share.Share, error) {
 	if len(files) < 2 {
-		return errors.New("combine: give at least two share files")
+		return nil, share.Share{}, errors.New("give at least two share files")
 	}
 	var shares []share.Share
+	seen := map[byte]string{}
 	for _, f := range files {
 		s, err := readShare(f)
 		if err != nil {
-			return err
+			return nil, share.Share{}, err
 		}
 		if len(shares) > 0 && (s.SetID != shares[0].SetID || s.Epoch != shares[0].Epoch) {
-			return fmt.Errorf("%s belongs to a different set or epoch", f)
+			return nil, share.Share{}, fmt.Errorf("%s belongs to a different set or epoch than %s", f, files[0])
 		}
+		if other, dup := seen[s.Index]; dup {
+			return nil, share.Share{}, fmt.Errorf("%s and %s are the same share (number %d)", other, f, s.Index)
+		}
+		seen[s.Index] = f
 		shares = append(shares, s)
 	}
 	if k := int(shares[0].Threshold); len(shares) < k {
-		return fmt.Errorf("this set needs %d shares; only %d given", k, len(shares))
+		return nil, share.Share{}, fmt.Errorf("this set needs %d different shares; only %d given", k, len(shares))
 	}
 	parts := make([]shamir.Share, len(shares))
 	for i := range shares {
@@ -250,33 +261,55 @@ func cmdCombine(args []string, stdout, stderr io.Writer) error {
 	}
 	secret, err := shamir.Combine(parts)
 	if err != nil {
+		return nil, share.Share{}, err
+	}
+	return secret, shares[0], nil
+}
+
+// checkAgainstLedger confirms a rebuilt secret against a ledger's fingerprint.
+func checkAgainstLedger(path string, secret []byte, s share.Share) error {
+	l, err := ledger.Load(path)
+	if err != nil {
+		return err
+	}
+	if l.SetLabel() != s.SetLabel() {
+		return fmt.Errorf("the shares are from set %s, the ledger is for set %s", s.SetLabel(), l.SetLabel())
+	}
+	ok, err := l.MatchesSecret(secret)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("the rebuilt key does NOT match the ledger's fingerprint: a share is wrong or damaged")
+	}
+	return nil
+}
+
+func cmdCombine(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("combine", stderr)
+	ledgerPath := fs.String("ledger", "", "ledger to confirm the rebuilt key against (optional)")
+	show := fs.Bool("show-key", false, "print the rebuilt key (for testing only)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	secret, first, err := rebuildSecret(fs.Args())
+	if err != nil {
 		return err
 	}
 	defer clear(secret)
 
 	fmt.Fprintln(stdout, banner)
 	if *ledgerPath != "" {
-		l, err := ledger.Load(*ledgerPath)
-		if err != nil {
+		if err := checkAgainstLedger(*ledgerPath, secret, first); err != nil {
 			return err
 		}
-		if l.SetLabel() != shares[0].SetLabel() {
-			return fmt.Errorf("the shares are from set %s, the ledger is for set %s", shares[0].SetLabel(), l.SetLabel())
-		}
-		ok, err := l.MatchesSecret(secret)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return errors.New("the rebuilt key does NOT match the ledger's fingerprint: a share is wrong or damaged")
-		}
-		fmt.Fprintf(stdout, "\nRebuilt the key from %d shares. It matches the ledger's fingerprint.\n", len(shares))
+		fmt.Fprintf(stdout, "\nRebuilt the key from %d shares. It matches the ledger's fingerprint.\n", len(fs.Args()))
 	} else {
-		fp, err := checkin.SecretFingerprint(secret, shares[0].SetID)
+		fp, err := checkin.SecretFingerprint(secret, first.SetID)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "\nRebuilt a key from %d shares. Fingerprint: %x\n", len(shares), fp)
+		fmt.Fprintf(stdout, "\nRebuilt a key from %d shares. Fingerprint: %x\n", len(fs.Args()), fp)
 		fmt.Fprintln(stdout, "Give -ledger to confirm it is the right key.")
 	}
 	if *show {
@@ -483,6 +516,167 @@ func cmdPage(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "Wrote the check-in page for set %s, share %d of %d, to %s.\n", s.SetLabel(), s.Index, s.Total, *out)
 	fmt.Fprintln(stdout, "Hand it over in person; never send it by email or link.")
 	return nil
+}
+
+func cmdLock(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("lock", stderr)
+	ledgerPath := fs.String("ledger", "", "your ledger file (required; only its public lock key is used)")
+	out := fs.String("out", "", "kit file to create, such as kit.sckit (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "ledger", *ledgerPath); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "out", *out); err != nil {
+		return err
+	}
+	inputs := fs.Args()
+	if len(inputs) == 0 {
+		return errors.New("lock: name the files and folders to lock")
+	}
+	if _, err := os.Lstat(*out); err == nil {
+		return fmt.Errorf("%s already exists; choose a new name so nothing is overwritten", *out)
+	}
+	l, err := ledger.Load(*ledgerPath)
+	if err != nil {
+		return err
+	}
+	lockKey, err := l.LockKeyBytes()
+	if err != nil {
+		return err
+	}
+	setID, err := l.SetIDBytes()
+	if err != nil {
+		return err
+	}
+
+	// Write to a temporary file and rename it at the end, so a failure
+	// never leaves a half-written kit behind.
+	tmp, err := os.CreateTemp(filepath.Dir(*out), "."+filepath.Base(*out)+".partial-*")
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			tmp.Close()
+			os.Remove(tmp.Name())
+		}
+	}()
+	bw := bufio.NewWriterSize(tmp, 1<<20)
+	w, err := kit.NewWriter(bw, lockKey, kit.Header{SetID: setID, Epoch: l.Epoch})
+	if err != nil {
+		return err
+	}
+	sum, err := kit.WriteArchive(w, inputs)
+	if err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	if err := bw.Flush(); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), *out); err != nil {
+		return err
+	}
+	ok = true
+
+	info, _ := os.Stat(*out)
+	fmt.Fprintln(stdout, banner)
+	fmt.Fprintf(stdout, "\nLocked %d files (%s) into %s (%s), for set %s.\n",
+		sum.Files, size(sum.Bytes), *out, size(info.Size()), l.SetLabel())
+	fmt.Fprintf(stdout, "Opening it needs any %d of the %d shares. Your original files were not changed.\n", l.Threshold, l.Total)
+	for _, s := range sum.Skipped {
+		fmt.Fprintf(stdout, "  Skipped (not a regular file): %s\n", s)
+	}
+	return nil
+}
+
+func cmdUnlock(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("unlock", stderr)
+	kitPath := fs.String("kit", "", "the kit file to open (required)")
+	out := fs.String("out", "", "new folder to put the files in (required)")
+	ledgerPath := fs.String("ledger", "", "ledger to confirm the rebuilt key against (optional)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "kit", *kitPath); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "out", *out); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(*out); err == nil {
+		return fmt.Errorf("%s already exists; choose a new folder", *out)
+	}
+
+	f, err := os.Open(*kitPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	locked, err := kit.Parse(f)
+	if err != nil {
+		return err
+	}
+	secret, first, err := rebuildSecret(fs.Args())
+	if err != nil {
+		return err
+	}
+	defer clear(secret)
+	if first.SetID != locked.Header.SetID || first.Epoch != locked.Header.Epoch {
+		return fmt.Errorf("the shares are for set %s (epoch %d), but the kit is for set %s (epoch %d)",
+			first.SetLabel(), first.Epoch, share.SetLabel(locked.Header.SetID), locked.Header.Epoch)
+	}
+	if *ledgerPath != "" {
+		if err := checkAgainstLedger(*ledgerPath, secret, first); err != nil {
+			return err
+		}
+	}
+	key, err := kit.UnlockKey(secret, first.SetID)
+	if err != nil {
+		return err
+	}
+	r, err := locked.Unlock(key)
+	if err != nil {
+		return err
+	}
+	// Read and verify everything before extracting anything.
+	data, err := io.ReadAll(io.LimitReader(r, kit.MaxPayloadSize+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > kit.MaxPayloadSize {
+		return errors.New("the kit is larger than this proof of concept handles")
+	}
+	sum, err := kit.ExtractArchive(data, *out, kit.DefaultLimits)
+	clear(data)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, banner)
+	fmt.Fprintf(stdout, "\nUnlocked %d files (%s) into %s.\n", sum.Files, size(sum.Bytes), *out)
+	return nil
+}
+
+func size(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%d bytes", n)
+	}
 }
 
 func cmdCalendar(args []string, stdout, stderr io.Writer) error {

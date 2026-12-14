@@ -174,8 +174,8 @@ During a check-in you only read back a 6-digit code.
 `, s.SetLabel(), s.Index, s.Total, s.Threshold, s.Epoch, s.Text())
 }
 
-// ParseFile finds the share line (starting with "SC1-") in a share file and
-// parses it.
+// ParseFile finds a share in a share file and parses it. It accepts the
+// text file (a line starting with "SC1-") and the holder's HTML page.
 func ParseFile(text string) (Share, error) {
 	for line := range strings.SplitSeq(text, "\n") {
 		l := strings.TrimSpace(line)
@@ -183,5 +183,35 @@ func ParseFile(text string) (Share, error) {
 			return ParseText(l)
 		}
 	}
-	return Share{}, fmt.Errorf("%w: no line starting with %s- found", ErrInvalid, TextPrefix)
+	if m := findEmbedded(text); m != "" {
+		return ParseText(m)
+	}
+	return Share{}, fmt.Errorf("%w: no share (starting with %s-) found", ErrInvalid, TextPrefix)
+}
+
+// findEmbedded returns the first "SC1-..." run of base32 characters and
+// dashes anywhere in text (such as a holder's HTML page), or "".
+func findEmbedded(text string) string {
+	marker := TextPrefix + "-"
+	for i := 0; i+len(marker) <= len(text); i++ {
+		if text[i] != 'S' && text[i] != 's' {
+			continue
+		}
+		if !strings.EqualFold(text[i:i+len(marker)], marker) {
+			continue
+		}
+		if i > 0 && isBase32(text[i-1]) {
+			continue // part of a longer word
+		}
+		end := i + len(TextPrefix)
+		for end < len(text) && (text[end] == '-' || isBase32(text[end])) {
+			end++
+		}
+		return text[i:end]
+	}
+	return ""
+}
+
+func isBase32(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '2' && c <= '7'
 }
