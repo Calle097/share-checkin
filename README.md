@@ -287,4 +287,4 @@ The tests check the code against outside references, not just against itself:
 
 ## Licence
 
-No licence has been chosen yet.
+MIT; see [LICENSE](LICENSE). The licence allows any use, but this is still a proof of concept: don't use it to protect real secrets.
