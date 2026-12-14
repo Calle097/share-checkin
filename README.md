@@ -21,7 +21,7 @@ This project is a proof of concept for the missing piece: **serverless check-ins
 ## How a check-in works
 
 1. `share-checkin challenge` gives you a one-time number for a holder, such as `999-736-1416`, and a ready-to-send message.
-2. The holder enters the number into their share page. For now that's `share-checkin answer`; an offline HTML page comes next. The page computes a 6-digit code from their share.
+2. The holder types the number into their **check-in page**, which shows a 6-digit code computed from their share. The page is one offline HTML file with their share built in, and it opens in any browser. (`share-checkin answer` does the same from the command line.)
 3. They read the code back by phone, text or email. It reveals nothing about the share.
 4. `share-checkin verify` checks the code. Your ledger keeps a *check key* for each share, derived one-way from it, which can confirm answers but can't be turned back into the share.
 5. `share-checkin status` shows who passed recently and whether enough holders are current to still rebuild the key.
@@ -35,6 +35,7 @@ The details and the security analysis are in [docs/DESIGN.md](docs/DESIGN.md).
 Requires Go 1.27. There are no third-party dependencies.
 
 ```
+go generate ./page            # builds the check-in engine for the holder pages
 go build ./cmd/share-checkin
 
 share-checkin split -k 2 -n 3 -out demo
@@ -46,7 +47,9 @@ share-checkin combine   -ledger demo/ledger.json demo/shares/share-1.txt demo/sh
 share-checkin calendar  -ledger demo/ledger.json -out checkins.ics
 ```
 
-(Use the number and code your own run prints.) `status` after one check-in:
+(Use the number and code your own run prints.) `split` writes, for each holder, `share-N.html` (their check-in page) and `share-N.txt` (a printable backup). Open `demo/shares/share-2.html` in a browser to see what a holder sees.
+
+`status` after one check-in:
 
 ```
 Set 4981-3D06, epoch 1: any 2 of 3 shares rebuild the key. Check-in every 365 days.
@@ -74,10 +77,13 @@ In real use, each share would be handed to its holder in person and then deleted
   - holder status and an overall health verdict
   - calendar reminders (`.ics`)
 - Command-line tool
+- **Holder check-in page:** one offline HTML file per holder.
+  - The check-in runs the same Go code, compiled to WebAssembly, so the cryptography exists only once.
+  - The page's JavaScript only handles input and output.
+  - A strict Content-Security-Policy blocks all network access.
 
 **Next**
 
-- [ ] Holder page: one offline HTML file per holder. It will be an independent JavaScript implementation that must match the Go code on shared test vectors.
 - [ ] Encrypting real files with the split key, and recovering them from the page
 - [ ] Revoking and resharing (a new key epoch)
 - [ ] Encrypting the ledger
@@ -106,6 +112,8 @@ The tests check the code against outside references, not just against itself:
   - single-use challenges and expiry
   - status rules and calendar output
   - the full flow end to end
+- **The holder page in a real browser:** a test opens a generated page in headless Chrome (or Edge), types challenges into it and presses the button. The page must show exactly the codes the Go code computes, and must reject mistyped numbers. If no browser is found, the test is skipped.
+- **Page lockdown:** every inline script and style must be allowed by hash, and nothing may load from outside.
 - **Fuzzing** of splitting, combining and share parsing.
 
 ## Security notes

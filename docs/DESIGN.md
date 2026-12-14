@@ -15,12 +15,12 @@ The weak spot is time. A split meant to last for years quietly decays: people lo
 - without rebuilding the key,
 - in a way a non-technical holder can do in a minute.
 
-**Non-goals for this proof of concept:** encrypting real files, revoking or resharing, and the holder-facing HTML page. These are listed in section 9.
+**Non-goals for this proof of concept:** encrypting real files, and revoking or resharing. These are listed in section 9.
 
 ## 2. Roles
 
 - **Owner:** creates the split and keeps the *ledger*, a record with one *check key* per holder.
-- **Holders:** each keep one share, which will later be a single offline HTML page; for now it is a text file.
+- **Holders:** each keep one share, as an offline HTML check-in page (section 6.7) plus a text file that serves as a printable backup.
 
 ## 3. The secret
 
@@ -126,6 +126,41 @@ Stored in the ledger so that `combine` can confirm a rebuilt key is the right on
 
 `share-checkin calendar` writes an iCalendar file (RFC 5545) with one all-day event per holder on their next due date, so any calendar app can remind the owner. No background service is needed.
 
+### 6.7 The holder page
+
+Each holder gets one self-contained HTML file, about 4 MB, that works offline in any modern browser. It contains:
+
+- the holder's share, as text in a hidden element;
+- **the check-in engine:** the same Go `share` and `checkin` packages the command-line tool uses, compiled to WebAssembly (`cmd/checkin-wasm`) and embedded as base64;
+- Go's matching loader script (`wasm_exec.js`, copied from the Go installation that built the engine);
+- a small UI script (`page/ui.js`). It only reads the number, shows messages and displays the code; it does no cryptography.
+
+**Why WebAssembly instead of JavaScript.** Writing the check-in a second time in JavaScript would mean two implementations to keep in step. Compiling the Go code means the cryptography exists once, and a later recovery page can reuse the Shamir and decryption code as-is. The costs:
+
+- the page is about 4 MB instead of a few kilobytes, which is acceptable for a file handed over on a USB stick;
+- the engine inside the page is not readable source, but it can be rebuilt from this repository with the same Go version and compared;
+- there is no independent second implementation to cross-check against. The Go tests compensate by checking against RFC test values and a separately written reference (section 8).
+
+**Lockdown.** The page carries a Content-Security-Policy that allows no network access at all:
+
+```
+default-src 'none'; script-src 'wasm-unsafe-eval' 'sha256-…' 'sha256-…';
+style-src 'sha256-…'; base-uri 'none'; form-action 'none'
+```
+
+Only the exact inline scripts and style whose hashes are listed can run, `wasm-unsafe-eval` permits compiling the embedded engine, and nothing can be fetched, loaded or sent anywhere. The page asks for one thing only: a 10-digit number, filtered to digits as it is typed.
+
+**What the holder sees:**
+
+- the set label and share number;
+- the fixed warning (section 7.5);
+- one input and one button;
+- the 6-digit code, with "read this code back… never send this file".
+
+Mistyped numbers are caught by the check digit and get a plain-language message.
+
+**Building.** `go generate ./page` builds the engine and copies the loader into `page/assets/`, where they are embedded into the command-line tool. These generated files are not committed. Without them, `split` writes only the text files and says how to add the pages.
+
 ## 7. Security analysis
 
 ### 7.1 What a check-in proves
@@ -180,19 +215,19 @@ The code is checked against outside references, not only against itself:
 - Share format: every single-bit flip and every one-character typo is rejected.
 - Truncation against the RFC 4226 test values; a hand-written HKDF against RFC 5869 test case 1, which then recomputes the check key and answer from this document.
 - Ledger rules, the command-line flow end to end, and fuzzing of splitting, combining and share parsing.
+- **The holder page in a real browser.** The test opens a generated page in headless Chrome (or Edge), types challenges into it, and presses the button. The codes it shows must equal the Go codes, and mistyped or short numbers must produce the right messages. Separate tests check that every inline script and style is allowed by hash and that the page loads nothing from outside.
 
 ## 9. Not built yet
 
-1. **Holder page:** one offline HTML file per holder, with the share embedded and the check-in computed with the browser's built-in Web Crypto API. It will be a deliberately independent JavaScript implementation, which must match the Go code on shared test vectors. A strict Content-Security-Policy will allow no network access. It will show the fixed warning and the set label, and accept only a challenge.
-2. **Real files:** encrypt files with the split key and recover them from the page.
-3. **Revoking and resharing:** a new random key for a new epoch, new shares, and old shares retired. Stored files' keys are re-wrapped, not re-encrypted. Old copies made before a reshare still open with old shares, and the tool must say so.
-4. **Encrypted ledger.**
-5. **Email automation (optional):** the tool sends challenge emails and reads replies by itself (SMTP is in Go's standard library; IMAP is not). Points to design:
+1. **Real files:** encrypt files with the split key and recover them from the page.
+2. **Revoking and resharing:** a new random key for a new epoch, new shares, and old shares retired. Stored files' keys are re-wrapped, not re-encrypted. Old copies made before a reshare still open with old shares, and the tool must say so.
+3. **Encrypted ledger.**
+4. **Email automation (optional):** the tool sends challenge emails and reads replies by itself (SMTP is in Go's standard library; IMAP is not). Points to design:
    - Your email account and its login become part of the setup.
    - Replies are parsed for a 6-digit code only.
    - Automation must not weaken the "digits only, no links" habit.
    - An alternative is a "mailbox" relay that only passes challenges and codes, holds no secrets, and can disappear without losing anything.
-6. **Offering the check-in to ReMemory,** an existing open-source tool that already covers the rest of the emergency-kit idea.
+5. **Offering the check-in to ReMemory,** an existing open-source tool that already covers the rest of the emergency-kit idea.
 
 ## 10. Open questions
 

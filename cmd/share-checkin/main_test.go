@@ -152,6 +152,34 @@ func TestCombineDetectsMismatch(t *testing.T) {
 	}
 }
 
+// split writes a page per holder when the engine is built, and the page
+// command rebuilds one from a share file.
+func TestHolderPages(t *testing.T) {
+	setClock(t, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
+	dir := filepath.Join(t.TempDir(), "kit")
+	out := mustCLI(t, "split", "-out", dir)
+	if strings.Contains(out, "no check-in engine") {
+		t.Skip("engine not built; run: go generate ./page")
+	}
+	for i := 1; i <= 3; i++ {
+		p := filepath.Join(dir, "shares", "share-"+string(rune('0'+i))+".html")
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("holder page %d: %v", i, err)
+		}
+		if !strings.Contains(string(data), "share "+string(rune('0'+i))+" of 3") {
+			t.Errorf("page %d is for the wrong share", i)
+		}
+	}
+	rebuilt := filepath.Join(dir, "again.html")
+	mustCLI(t, "page", "-share", filepath.Join(dir, "shares", "share-2.txt"), "-out", rebuilt)
+	a, _ := os.ReadFile(filepath.Join(dir, "shares", "share-2.html"))
+	b, _ := os.ReadFile(rebuilt)
+	if !bytes.Equal(a, b) {
+		t.Error("the page command made a different page from the same share")
+	}
+}
+
 func TestErrors(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "kit")
 	mustCLI(t, "split", "-out", dir)

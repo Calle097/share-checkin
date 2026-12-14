@@ -19,6 +19,7 @@ import (
 
 	"share-checkin/checkin"
 	"share-checkin/ledger"
+	"share-checkin/page"
 	"share-checkin/shamir"
 	"share-checkin/share"
 )
@@ -45,6 +46,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		"verify":    cmdVerify,
 		"status":    cmdStatus,
 		"calendar":  cmdCalendar,
+		"page":      cmdPage,
 	}
 	name := args[0]
 	if name == "help" || name == "-h" || name == "--help" {
@@ -79,8 +81,9 @@ Owner commands:
   status     Show who has checked in recently
   calendar   Export check-in reminders as a calendar file (.ics)
   combine    Rebuild the key from shares and confirm it against the ledger
+  page       Make a holder's offline check-in page from their share file
 
-Holder command (what the holder's page will do):
+Holder command (the same thing the holder's page does):
   answer     Turn a challenge into a check-in code, using your share
 
 Run "share-checkin <command> -h" for a command's flags.
@@ -144,6 +147,7 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	keys := make([]checkin.Key, len(parts))
+	pages := true
 	for i, p := range parts {
 		s := share.Share{SetID: setID, Epoch: 1, Threshold: byte(*k), Total: byte(*n), Index: p.X}
 		copy(s.Value[:], p.Y)
@@ -151,9 +155,22 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 		if keys[i], err = checkin.DeriveKey(s); err != nil {
 			return err
 		}
-		path := filepath.Join(sharesDir, fmt.Sprintf("share-%d.txt", p.X))
-		if err := os.WriteFile(path, []byte(share.FormatFile(s)), 0o600); err != nil {
+		base := filepath.Join(sharesDir, fmt.Sprintf("share-%d", p.X))
+		if err := os.WriteFile(base+".txt", []byte(share.FormatFile(s)), 0o600); err != nil {
 			return err
+		}
+		if pages {
+			html, err := page.Generate(s)
+			switch {
+			case errors.Is(err, page.ErrAssetsMissing):
+				pages = false
+			case err != nil:
+				return err
+			default:
+				if err := os.WriteFile(base+".html", html, 0o600); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	fp, err := checkin.SecretFingerprint(secret, setID)
@@ -173,6 +190,12 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "\nCreated set %s: %d shares, any %d rebuild the key.\n", l.SetLabel(), *n, *k)
 	fmt.Fprintf(stdout, "  Ledger (you keep this):    %s\n", ledgerPath)
 	fmt.Fprintf(stdout, "  Shares (hand these out):   %s\n", sharesDir)
+	if pages {
+		fmt.Fprintln(stdout, "    share-N.html is the holder's offline check-in page; share-N.txt is a printable backup.")
+	} else {
+		fmt.Fprintln(stdout, "    Only share-N.txt was written: this build has no check-in engine, so no holder pages.")
+		fmt.Fprintln(stdout, "    Run \"go generate ./page\", rebuild, then use \"share-checkin page\" to make them.")
+	}
 	fmt.Fprintf(stdout, `
 Next steps:
   1. Give each holder their share in person, and compare the set label (%s).
@@ -430,6 +453,35 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stdout, "AT RISK.")
 		fmt.Fprintln(stdout, "Run check-ins now. If too few holders can pass, reshare before more shares are lost.")
 	}
+	return nil
+}
+
+func cmdPage(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("page", stderr)
+	sharePath := fs.String("share", "", "the holder's share file (required)")
+	out := fs.String("out", "", "page to write, such as share-2.html (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "share", *sharePath); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "out", *out); err != nil {
+		return err
+	}
+	s, err := readShare(*sharePath)
+	if err != nil {
+		return err
+	}
+	html, err := page.Generate(s)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(*out, html, 0o600); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Wrote the check-in page for set %s, share %d of %d, to %s.\n", s.SetLabel(), s.Index, s.Total, *out)
+	fmt.Fprintln(stdout, "Hand it over in person; never send it by email or link.")
 	return nil
 }
 

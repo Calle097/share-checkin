@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{.CSP}}">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Share check-in · set {{.SetLabel}} · share {{.Index}} of {{.Total}}</title>
+<style>{{.Style}}</style>
+</head>
+<body>
+<main>
+<p class="poc">Proof of concept: do not use for real secrets.</p>
+<h1>Share check-in</h1>
+<p class="meta">Set <strong>{{.SetLabel}}</strong> · share {{.Index}} of {{.Total}} · any {{.Threshold}} shares rebuild the key</p>
+
+<section class="warning" aria-labelledby="warning-title">
+<h2 id="warning-title">Read this first</h2>
+<p>Nobody, including the person who gave you this page, will ever ask you to send this file, upload it, type it into a website, or photograph it.</p>
+<p>A check-in only ever asks you to type in a 10-digit number they gave you, and read back the 6-digit code this page shows. Only do it if you were expecting the check-in. If a message about it contains a link or a file, ignore it.</p>
+</section>
+
+<form id="checkin" autocomplete="off">
+<label for="challenge">Number you were given</label>
+<input id="challenge" inputmode="numeric" placeholder="123-456-7890" maxlength="14" spellcheck="false" disabled>
+<button type="submit" disabled>Show my code</button>
+<p id="message" role="status" aria-live="polite">Starting…</p>
+</form>
+
+<section id="result" hidden>
+<p>Your check-in code:</p>
+<p id="code" class="code"></p>
+<p>Read this code back to the person who started the check-in. That's all: never send this file.</p>
+</section>
+
+<noscript><p class="error">This page needs JavaScript to work. Open it in a browser such as Chrome, Edge, Firefox or Safari.</p></noscript>
+</main>
+<div id="share" hidden>{{.ShareText}}</div>
+<div id="engine" hidden>{{.Engine}}</div>
+{{range .Scripts}}<script>{{.}}</script>
+{{end}}</body>
+</html>

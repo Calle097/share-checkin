@@ -1,0 +1,20 @@
+:root { color-scheme: light dark; --accent: #1d4ed8; --warn-bg: #fff7e6; --warn-border: #d97706; --error: #b91c1c; }
+@media (prefers-color-scheme: dark) { :root { --accent: #93b4ff; --warn-bg: #2a2110; --warn-border: #f59e0b; --error: #fca5a5; } }
+body { margin: 0; font: 18px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 36rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+h1 { margin: 0.25rem 0; font-size: 1.8rem; }
+h2 { margin: 0 0 0.5rem; font-size: 1.1rem; }
+.poc { margin: 0; font-size: 0.85rem; opacity: 0.75; }
+.meta { margin-top: 0; }
+.warning { margin: 1.25rem 0; padding: 1rem 1.25rem; border-left: 6px solid var(--warn-border); background: var(--warn-bg); border-radius: 6px; }
+.warning p { margin: 0.5rem 0; }
+form { display: grid; gap: 0.6rem; margin-top: 1.5rem; }
+label { font-weight: 600; }
+input { font: inherit; font-size: 1.6rem; letter-spacing: 0.08em; padding: 0.5rem 0.75rem; border: 2px solid currentColor; border-radius: 8px; }
+button { font: inherit; font-weight: 600; padding: 0.75rem 1rem; border: 0; border-radius: 8px; background: var(--accent); color: #fff; cursor: pointer; }
+button:disabled, input:disabled { opacity: 0.5; cursor: default; }
+@media (prefers-color-scheme: dark) { button { color: #0b1020; } }
+#message { min-height: 1.5em; margin: 0; }
+.error { color: var(--error); font-weight: 600; }
+#result { margin-top: 1.5rem; padding: 1rem 1.25rem; border: 2px solid var(--accent); border-radius: 8px; }
+.code { margin: 0.25rem 0; font: 700 2.6rem/1.2 ui-monospace, "Cascadia Mono", Consolas, monospace; letter-spacing: 0.12em; }

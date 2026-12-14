@@ -2,6 +2,10 @@
 /share-checkin
 /share-checkin.exe
 
+# Generated holder-page assets (go generate ./page)
+/page/assets/checkin.wasm
+/page/assets/wasm_exec.js
+
 # Local demo runs (they contain real share files)
 /demo/
 
