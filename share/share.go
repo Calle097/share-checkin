@@ -162,9 +162,9 @@ func FormatFile(s Share) string {
 	return fmt.Sprintf(`SHARE-CHECKIN SHARE
 (proof of concept: do not use for real secrets)
 
-Set:    %s
-Share:  %d of %d. Any %d shares together can rebuild the key.
-Epoch:  %d
+Set:      %s
+Share:    %d of %d. Any %d shares together can rebuild the key.
+Version:  %d. If you are given a newer version, destroy this one.
 
 Keep this private. Nobody, including the person who gave it to you, will
 ever ask you to send this share, type it into a website, or photograph it.

@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -52,6 +53,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		"page":      cmdPage,
 		"lock":      cmdLock,
 		"unlock":    cmdUnlock,
+		"reshare":   cmdReshare,
 	}
 	name := args[0]
 	if name == "help" || name == "-h" || name == "--help" {
@@ -86,6 +88,8 @@ Owner commands:
   verify     Check the code a holder read back
   status     Show who has checked in recently
   calendar   Export check-in reminders as a calendar file (.ics)
+  reshare    Replace the key and all shares: remove or add holders, change k,
+             and re-wrap existing kits so old shares stop opening them
   combine    Rebuild the key from shares and confirm it against the ledger
   page       Make a holder's offline check-in page from their share file
 
@@ -139,9 +143,6 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("%s already exists; choose a new folder so nothing is overwritten", *out)
 	}
 	sharesDir := filepath.Join(*out, "shares")
-	if err := os.MkdirAll(sharesDir, 0o700); err != nil {
-		return err
-	}
 
 	secret := make([]byte, share.ValueSize)
 	defer clear(secret)
@@ -149,36 +150,13 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 	var setID [share.SetIDSize]byte
 	rand.Read(setID[:])
 
-	parts, err := shamir.Split(secret, *n, *k)
+	shares, keys, err := makeShares(secret, setID, 1, *n, *k)
 	if err != nil {
 		return err
 	}
-	keys := make([]checkin.Key, len(parts))
-	pages := true
-	for i, p := range parts {
-		s := share.Share{SetID: setID, Epoch: 1, Threshold: byte(*k), Total: byte(*n), Index: p.X}
-		copy(s.Value[:], p.Y)
-		clear(p.Y)
-		if keys[i], err = checkin.DeriveKey(s); err != nil {
-			return err
-		}
-		base := filepath.Join(sharesDir, fmt.Sprintf("share-%d", p.X))
-		if err := os.WriteFile(base+".txt", []byte(share.FormatFile(s)), 0o600); err != nil {
-			return err
-		}
-		if pages {
-			html, err := page.Generate(s)
-			switch {
-			case errors.Is(err, page.ErrAssetsMissing):
-				pages = false
-			case err != nil:
-				return err
-			default:
-				if err := os.WriteFile(base+".html", html, 0o600); err != nil {
-					return err
-				}
-			}
-		}
+	pages, err := writeShareFiles(sharesDir, shares)
+	if err != nil {
+		return err
 	}
 	fp, err := checkin.SecretFingerprint(secret, setID)
 	if err != nil {
@@ -201,12 +179,7 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "\nCreated set %s: %d shares, any %d rebuild the key.\n", l.SetLabel(), *n, *k)
 	fmt.Fprintf(stdout, "  Ledger (you keep this):    %s\n", ledgerPath)
 	fmt.Fprintf(stdout, "  Shares (hand these out):   %s\n", sharesDir)
-	if pages {
-		fmt.Fprintln(stdout, "    share-N.html is the holder's offline check-in page; share-N.txt is a printable backup.")
-	} else {
-		fmt.Fprintln(stdout, "    Only share-N.txt was written: this build has no check-in engine, so no holder pages.")
-		fmt.Fprintln(stdout, "    Run \"go generate ./page\", rebuild, then use \"share-checkin page\" to make them.")
-	}
+	printPagesNote(stdout, pages)
 	fmt.Fprintf(stdout, `
 Next steps:
   1. Give each holder their share in person, and compare the set label (%s).
@@ -216,6 +189,67 @@ Next steps:
      Keeping all the shares in one place defeats the point of splitting.
 `, l.SetLabel(), ledgerPath)
 	return nil
+}
+
+// makeShares splits secret k-of-n for a set and epoch, and derives each
+// share's check key.
+func makeShares(secret []byte, setID [share.SetIDSize]byte, epoch uint32, n, k int) ([]share.Share, []checkin.Key, error) {
+	parts, err := shamir.Split(secret, n, k)
+	if err != nil {
+		return nil, nil, err
+	}
+	shares := make([]share.Share, len(parts))
+	keys := make([]checkin.Key, len(parts))
+	for i, p := range parts {
+		s := share.Share{SetID: setID, Epoch: epoch, Threshold: byte(k), Total: byte(n), Index: p.X}
+		copy(s.Value[:], p.Y)
+		clear(p.Y)
+		if keys[i], err = checkin.DeriveKey(s); err != nil {
+			return nil, nil, err
+		}
+		shares[i] = s
+	}
+	return shares, keys, nil
+}
+
+// writeShareFiles writes share-N.txt for every share into dir, plus the
+// holder page share-N.html when this build includes the check-in engine.
+// It reports whether pages were written.
+func writeShareFiles(dir string, shares []share.Share) (bool, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false, err
+	}
+	pages := true
+	for _, s := range shares {
+		base := filepath.Join(dir, fmt.Sprintf("share-%d", s.Index))
+		if err := os.WriteFile(base+".txt", []byte(share.FormatFile(s)), 0o600); err != nil {
+			return false, err
+		}
+		if !pages {
+			continue
+		}
+		html, err := page.Generate(s)
+		switch {
+		case errors.Is(err, page.ErrAssetsMissing):
+			pages = false
+		case err != nil:
+			return false, err
+		default:
+			if err := os.WriteFile(base+".html", html, 0o600); err != nil {
+				return false, err
+			}
+		}
+	}
+	return pages, nil
+}
+
+func printPagesNote(w io.Writer, pages bool) {
+	if pages {
+		fmt.Fprintln(w, "    share-N.html is the holder's offline page; share-N.txt is a printable backup.")
+	} else {
+		fmt.Fprintln(w, "    Only share-N.txt was written: this build has no check-in engine, so no holder pages.")
+		fmt.Fprintln(w, "    Run \"go generate ./page\", rebuild, then use \"share-checkin page\" to make them.")
+	}
 }
 
 func readShare(path string) (share.Share, error) {
@@ -383,14 +417,14 @@ func cmdChallenge(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, `
 Message you can send by phone, text or email:
 
-  Hi, it's time for our share check-in (set %s). Open your share page
-  (the one I gave you in person), type in this number: %s
+  Hi, it's time for our share check-in (set %s, version %d). Open your share
+  page (the one I gave you in person), type in this number: %s
   and send me back the 6-digit code it shows. Never send the share itself,
   and ignore any check-in message that includes a link or a file.
 
 When they reply:
   share-checkin verify -ledger %s -holder %d -code <their code>
-`, l.SetLabel(), pretty, *ledgerPath, h.Index)
+`, l.SetLabel(), l.Epoch, pretty, *ledgerPath, h.Index)
 	return nil
 }
 
@@ -479,6 +513,249 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stdout, "AT RISK.")
 		fmt.Fprintln(stdout, "Run check-ins now. If too few holders can pass, reshare before more shares are lost.")
 	}
+
+	if len(l.Kits) > 0 {
+		fmt.Fprintf(stdout, "\nKits (%d):\n", len(l.Kits))
+		for _, k := range l.Kits {
+			state := "current"
+			if k.Epoch != l.Epoch {
+				state = fmt.Sprintf("still on epoch %d: the old shares open it; delete it or lock its files again", k.Epoch)
+			}
+			if _, err := os.Stat(k.Path); err != nil {
+				state += " (not found at this path)"
+			}
+			fmt.Fprintf(stdout, "  %s  %s\n", k.Path, state)
+		}
+	}
+	if n := len(l.Retired); n > 0 {
+		last := l.Retired[n-1]
+		fmt.Fprintf(stdout, "\nReshared %d time(s). Epoch %d was retired on %s", n, last.Epoch, last.Retired.Local().Format("2006-01-02"))
+		if last.Reason != "" {
+			fmt.Fprintf(stdout, " (%s)", last.Reason)
+		}
+		fmt.Fprintln(stdout, ".")
+	}
+	return nil
+}
+
+// listFlag collects a flag that may be given several times.
+type listFlag []string
+
+func (f *listFlag) String() string     { return strings.Join(*f, ", ") }
+func (f *listFlag) Set(v string) error { *f = append(*f, v); return nil }
+
+func cmdReshare(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("reshare", stderr)
+	ledgerPath := fs.String("ledger", "", "your ledger file (required)")
+	out := fs.String("out", "", "new folder for the new shares (required)")
+	k := fs.Int("k", 0, "shares needed after the reshare (default: unchanged)")
+	remove := fs.String("remove", "", "holder numbers to remove, comma-separated, such as 2 or 2,3")
+	add := fs.String("add", "", "labels of holders to add, comma-separated")
+	reason := fs.String("reason", "", "why you are resharing, kept in the ledger (optional)")
+	var extraKits listFlag
+	fs.Var(&extraKits, "kit", "a kit the ledger doesn't list, to re-wrap too (can be repeated)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "ledger", *ledgerPath); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "out", *out); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(*out); err == nil {
+		return fmt.Errorf("%s already exists; choose a new folder so nothing is overwritten", *out)
+	}
+	l, err := ledger.Load(*ledgerPath)
+	if err != nil {
+		return err
+	}
+
+	// The new holder list: current holders minus removed ones, plus added.
+	removed := map[int]bool{}
+	if *remove != "" {
+		for part := range strings.SplitSeq(*remove, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(part))
+			if err != nil {
+				return fmt.Errorf("-remove: %q is not a holder number", part)
+			}
+			if _, err := l.Holder(n); err != nil {
+				return err
+			}
+			removed[n] = true
+		}
+	}
+	var labels []string
+	for _, h := range l.Holders {
+		if !removed[h.Index] {
+			labels = append(labels, h.Label)
+		}
+	}
+	if *add != "" {
+		for part := range strings.SplitSeq(*add, ",") {
+			if label := strings.TrimSpace(part); label != "" {
+				labels = append(labels, label)
+			}
+		}
+	}
+	threshold := *k
+	if threshold == 0 {
+		threshold = l.Threshold
+	}
+	if threshold < 2 || threshold > len(labels) || len(labels) > 255 {
+		return fmt.Errorf("after the change there would be %d holders with %d needed; use -k to set 2 to %d",
+			len(labels), threshold, len(labels))
+	}
+	if len(removed) == 0 && *add == "" && *k == 0 {
+		fmt.Fprintln(stdout, "No holders added or removed: resharing gives everyone a new share and retires the old ones.")
+	}
+
+	// The current secret, from the current shares.
+	secret, first, err := rebuildSecret(fs.Args())
+	if err != nil {
+		return err
+	}
+	defer clear(secret)
+	if first.Epoch != l.Epoch {
+		return fmt.Errorf("these shares are from epoch %d, but the ledger is at epoch %d", first.Epoch, l.Epoch)
+	}
+	if err := checkAgainstLedger(*ledgerPath, secret, first); err != nil {
+		return err
+	}
+	setID, err := l.SetIDBytes()
+	if err != nil {
+		return err
+	}
+	oldKey, err := kit.UnlockKey(secret, setID)
+	if err != nil {
+		return err
+	}
+
+	// A brand-new secret for the next epoch.
+	nextEpoch := l.Epoch + 1
+	newSecret := make([]byte, share.ValueSize)
+	defer clear(newSecret)
+	rand.Read(newSecret)
+	shares, keys, err := makeShares(newSecret, setID, nextEpoch, len(labels), threshold)
+	if err != nil {
+		return err
+	}
+	newLockKey, err := kit.LockKey(newSecret, setID)
+	if err != nil {
+		return err
+	}
+	fp, err := checkin.SecretFingerprint(newSecret, setID)
+	if err != nil {
+		return err
+	}
+
+	// The kits to carry forward: the ledger's kits of this epoch, plus any
+	// named with -kit.
+	type job struct {
+		path, id, tmp string
+		extra         bool // named with -kit, not yet in the ledger
+	}
+	var jobs []*job
+	var missing []string
+	seen := map[string]bool{}
+	for _, rec := range l.Kits {
+		if rec.Epoch != l.Epoch {
+			continue
+		}
+		if _, id, err := kit.Inspect(rec.Path); err != nil || id != rec.ID {
+			missing = append(missing, rec.Path)
+			continue
+		}
+		jobs = append(jobs, &job{path: rec.Path, id: rec.ID})
+		seen[strings.ToLower(rec.Path)] = true
+	}
+	for _, p := range extraKits {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return err
+		}
+		if seen[strings.ToLower(abs)] {
+			continue
+		}
+		h, id, err := kit.Inspect(abs)
+		if err != nil {
+			return fmt.Errorf("nothing was changed: %w", err)
+		}
+		if h.SetID != setID || h.Epoch != l.Epoch {
+			return fmt.Errorf("nothing was changed: %s is not a kit of set %s, epoch %d", abs, l.SetLabel(), l.Epoch)
+		}
+		jobs = append(jobs, &job{path: abs, id: id, extra: true})
+		seen[strings.ToLower(abs)] = true
+	}
+
+	// Verify every kit and prepare its re-wrapped copy. Nothing changes yet.
+	cleanup := func() {
+		for _, j := range jobs {
+			if j.tmp != "" {
+				os.Remove(j.tmp)
+			}
+		}
+	}
+	for _, j := range jobs {
+		j.tmp, err = kit.RewrapToTemp(j.path, oldKey, newLockKey, kit.Header{SetID: setID, Epoch: nextEpoch})
+		if err != nil {
+			cleanup()
+			return fmt.Errorf("nothing was changed: %w", err)
+		}
+	}
+	sharesDir := filepath.Join(*out, "shares")
+	pages, err := writeShareFiles(sharesDir, shares)
+	if err != nil {
+		cleanup()
+		os.RemoveAll(*out)
+		return fmt.Errorf("nothing was changed: %w", err)
+	}
+
+	// Commit: replace the kits, then move the ledger to the new epoch.
+	var rewrapped []string
+	for _, j := range jobs {
+		if err := os.Rename(j.tmp, j.path); err != nil {
+			cleanup()
+			return fmt.Errorf("could not replace %s (%v); %d kits were already re-wrapped and the ledger was NOT updated. The new shares are in %s",
+				j.path, err, len(rewrapped), sharesDir)
+		}
+		j.tmp = ""
+		rewrapped = append(rewrapped, j.id)
+	}
+	from := l.Epoch
+	if err := l.Advance(threshold, keys, labels, fp, newLockKey, *reason, rewrapped, now()); err != nil {
+		return err
+	}
+	for _, j := range jobs {
+		if j.extra {
+			l.RecordKit(j.id, j.path, l.Epoch, now())
+		}
+	}
+	if err := l.Save(*ledgerPath); err != nil {
+		return fmt.Errorf("the kits were re-wrapped but the ledger could not be saved (%v). The new shares are in %s", err, sharesDir)
+	}
+
+	fmt.Fprintln(stdout, banner)
+	fmt.Fprintf(stdout, "\nReshared set %s from epoch %d to epoch %d. Any %d of %d shares now rebuild the key.\n",
+		l.SetLabel(), from, l.Epoch, l.Threshold, l.Total)
+	fmt.Fprintf(stdout, "  New shares (hand these out): %s\n", sharesDir)
+	printPagesNote(stdout, pages)
+	for _, h := range l.Holders {
+		fmt.Fprintf(stdout, "    share-%d  %s\n", h.Index, h.Label)
+	}
+	fmt.Fprintf(stdout, "  Kits re-wrapped for the new shares: %d\n", len(rewrapped))
+	for _, m := range missing {
+		fmt.Fprintf(stdout, "  NOT re-wrapped (not found): %s\n", m)
+		fmt.Fprintln(stdout, "    Only the old shares can open it. If you find it, delete it or lock its files again.")
+	}
+	fmt.Fprintf(stdout, `
+Next steps:
+  1. Give each holder their new page in person, and do a first check-in with each.
+  2. Ask every holder to destroy their old page and any printed copy. Old shares can't
+     open your re-wrapped kits or pass check-ins, but they still open any copy of a kit
+     made before today, so delete old kit copies too (backups, holders' copies).
+  3. Delete the new shares folder from this computer once they are handed out.
+`)
 	return nil
 }
 
@@ -583,8 +860,25 @@ func cmdLock(args []string, stdout, stderr io.Writer) error {
 	}
 	ok = true
 
+	// Remember the kit, so a reshare can find and re-wrap it.
+	var warning string
+	if abs, err := filepath.Abs(*out); err != nil {
+		warning = err.Error()
+	} else if _, id, err := kit.Inspect(abs); err != nil {
+		warning = err.Error()
+	} else {
+		l.RecordKit(id, abs, l.Epoch, now())
+		if err := l.Save(*ledgerPath); err != nil {
+			warning = err.Error()
+		}
+	}
+
 	info, _ := os.Stat(*out)
 	fmt.Fprintln(stdout, banner)
+	if warning != "" {
+		fmt.Fprintf(stdout, "\nWarning: the kit was made, but the ledger could not record it (%s).\n", warning)
+		fmt.Fprintln(stdout, "A future reshare will only re-wrap it if you name it with -kit.")
+	}
 	fmt.Fprintf(stdout, "\nLocked %d files (%s) into %s (%s), for set %s.\n",
 		sum.Files, size(sum.Bytes), *out, size(info.Size()), l.SetLabel())
 	fmt.Fprintf(stdout, "Opening it needs any %d of the %d shares. Your original files were not changed.\n", l.Threshold, l.Total)

@@ -69,6 +69,13 @@ func TestUnlockErrors(t *testing.T) {
 	damaged := bytes.Clone(kitBytes)
 	damaged[len(damaged)-1] ^= 1
 
+	// The same set's kit, but labelled as epoch 2 (as after a reshare).
+	l, _ := kit.Parse(bytes.NewReader(kitBytes))
+	var v2 bytes.Buffer
+	lockKey, _ := kit.LockKey(make([]byte, 32), l.Header.SetID)
+	w, _ := kit.NewWriter(&v2, lockKey, kit.Header{SetID: l.Header.SetID, Epoch: 2})
+	w.Close()
+
 	cases := []struct {
 		name   string
 		kit    []byte
@@ -81,6 +88,7 @@ func TestUnlockErrors(t *testing.T) {
 		{"two sets mixed", kitBytes, []share.Share{shares[0], other[1]}, ErrMixedShares},
 		{"two epochs mixed", kitBytes, []share.Share{shares[0], nextEpoch}, ErrMixedShares},
 		{"other set's kit", otherKit, shares[:2], ErrWrongSet},
+		{"newer version's kit", v2.Bytes(), shares[:2], ErrWrongVersion},
 		{"damaged kit", damaged, shares[:2], kit.ErrDamaged},
 		{"not a kit", []byte("hello"), shares[:2], kit.ErrFormat},
 	}

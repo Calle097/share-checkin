@@ -112,6 +112,7 @@ var reasons = []struct {
 	{recovery.ErrMixedShares, "mixed"},
 	{recovery.ErrDuplicateShare, "duplicate"},
 	{recovery.ErrWrongSet, "wrong-set"},
+	{recovery.ErrWrongVersion, "wrong-version"},
 	{recovery.ErrTooLarge, "too-big"},
 	{kit.ErrWrongKey, "wrong-key"},
 	{kit.ErrDamaged, "damaged"},

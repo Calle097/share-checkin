@@ -140,7 +140,7 @@ func TestParseRejectsOtherFormats(t *testing.T) {
 func TestFileRoundTrip(t *testing.T) {
 	s := sample()
 	file := FormatFile(s)
-	for _, want := range []string{"proof of concept", "Share:  2 of 3", "Any 2 shares", s.SetLabel()} {
+	for _, want := range []string{"proof of concept", "Share:    2 of 3", "Any 2 shares", "Version:  1", s.SetLabel()} {
 		if !strings.Contains(file, want) {
 			t.Errorf("share file is missing %q", want)
 		}

@@ -79,6 +79,7 @@
     "mixed": "The shares are from different sets.",
     "duplicate": "The same share was added twice.",
     "wrong-set": "These shares belong to a different set than this locked file. Check that it's the right file.",
+    "wrong-version": "This locked file belongs to a different version of the set than these pages. After a reshare, use the newest pages: the version number is at the top of each page.",
     "wrong-key": "These shares can't open this locked file, or the file has been changed. Check that it's the right file.",
     "damaged": "The locked file is damaged or incomplete. Try another copy of it.",
     "not-a-kit": "That file isn't a locked kit. Its name should end in .sckit.",
@@ -94,8 +95,12 @@
         : from + " doesn't contain a share.", true);
       return false;
     }
-    if (info.setLabel !== own.setLabel || info.epoch !== own.epoch) {
+    if (info.setLabel !== own.setLabel) {
       show(recMessage, `${from} is a share for another set (${info.setLabel}), not this one (${own.setLabel}).`, true);
+      return false;
+    }
+    if (info.epoch !== own.epoch) {
+      show(recMessage, `${from} is version ${info.epoch} of this set, but this page is version ${own.epoch}. Use pages of the same, newest version.`, true);
       return false;
     }
     if (shares.has(info.index)) {

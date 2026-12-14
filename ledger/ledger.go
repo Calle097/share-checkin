@@ -50,17 +50,39 @@ var (
 
 // Ledger is the owner's record of one split.
 type Ledger struct {
-	Format       string    `json:"format"`
-	Version      int       `json:"version"`
-	SetID        string    `json:"setId"`
-	Epoch        uint32    `json:"epoch"`
-	Threshold    int       `json:"threshold"`
-	Total        int       `json:"total"`
-	IntervalDays int       `json:"intervalDays"`
-	SecretCheck  string    `json:"secretFingerprint"`
-	LockKey      string    `json:"lockKey"` // public; lets anyone with the ledger lock files for this set
-	Created      time.Time `json:"created"`
-	Holders      []*Holder `json:"holders"`
+	Format       string         `json:"format"`
+	Version      int            `json:"version"`
+	SetID        string         `json:"setId"`
+	Epoch        uint32         `json:"epoch"`
+	Threshold    int            `json:"threshold"`
+	Total        int            `json:"total"`
+	IntervalDays int            `json:"intervalDays"`
+	SecretCheck  string         `json:"secretFingerprint"`
+	LockKey      string         `json:"lockKey"` // public; lets anyone with the ledger lock files for this set
+	Created      time.Time      `json:"created"`
+	EpochStarted time.Time      `json:"epochStarted,omitzero"` // when the current epoch began; Created for epoch 1
+	Holders      []*Holder      `json:"holders"`
+	Kits         []KitRecord    `json:"kits,omitempty"`
+	Retired      []RetiredEpoch `json:"retiredEpochs,omitempty"`
+}
+
+// KitRecord remembers a kit locked for this set, so a reshare can find and
+// re-wrap it.
+type KitRecord struct {
+	ID     string    `json:"id"`
+	Path   string    `json:"path"`
+	Epoch  uint32    `json:"epoch"`
+	Locked time.Time `json:"locked"`
+}
+
+// RetiredEpoch records an epoch that a reshare replaced.
+type RetiredEpoch struct {
+	Epoch     uint32    `json:"epoch"`
+	Threshold int       `json:"threshold"`
+	Holders   []string  `json:"holders"`
+	Started   time.Time `json:"started"`
+	Retired   time.Time `json:"retired"`
+	Reason    string    `json:"reason,omitempty"`
 }
 
 // Holder is one share holder.
@@ -127,6 +149,75 @@ func New(setID [share.SetIDSize]byte, epoch uint32, threshold int, keys []checki
 		return nil, err
 	}
 	return l, nil
+}
+
+// epochStart returns when the current epoch began.
+func (l *Ledger) epochStart() time.Time {
+	if l.EpochStarted.IsZero() {
+		return l.Created
+	}
+	return l.EpochStarted
+}
+
+// Labels returns the holders' labels in share order.
+func (l *Ledger) Labels() []string {
+	labels := make([]string, len(l.Holders))
+	for i, h := range l.Holders {
+		labels[i] = h.Label
+	}
+	return labels
+}
+
+// RecordKit remembers a kit locked for this set. Recording the same kit
+// again updates its path and epoch.
+func (l *Ledger) RecordKit(id, path string, epoch uint32, now time.Time) {
+	for i := range l.Kits {
+		if l.Kits[i].ID == id {
+			l.Kits[i].Path, l.Kits[i].Epoch = path, epoch
+			return
+		}
+	}
+	l.Kits = append(l.Kits, KitRecord{ID: id, Path: path, Epoch: epoch, Locked: now.UTC()})
+}
+
+// Advance moves the ledger to the next epoch after a reshare: new holders
+// with new check keys, a new threshold, fingerprint and lock key. The
+// replaced epoch is kept in Retired, and the kits listed in rewrapped (by
+// ID) are marked as belonging to the new epoch. On error the ledger is
+// unchanged.
+func (l *Ledger) Advance(threshold int, keys []checkin.Key, labels []string,
+	secretFingerprint, lockKey []byte, reason string, rewrapped []string, now time.Time) error {
+	id, err := l.setID()
+	if err != nil {
+		return err
+	}
+	next, err := New(id, l.Epoch+1, threshold, keys, labels, secretFingerprint, lockKey, l.IntervalDays, now)
+	if err != nil {
+		return err
+	}
+	retired := RetiredEpoch{
+		Epoch:     l.Epoch,
+		Threshold: l.Threshold,
+		Holders:   l.Labels(),
+		Started:   l.epochStart(),
+		Retired:   now.UTC(),
+		Reason:    reason,
+	}
+	next.Created = l.Created
+	next.EpochStarted = now.UTC()
+	next.Retired = append(append([]RetiredEpoch(nil), l.Retired...), retired)
+	next.Kits = append([]KitRecord(nil), l.Kits...)
+	moved := map[string]bool{}
+	for _, k := range rewrapped {
+		moved[k] = true
+	}
+	for i := range next.Kits {
+		if moved[next.Kits[i].ID] {
+			next.Kits[i].Epoch = next.Epoch
+		}
+	}
+	*l = *next
+	return nil
 }
 
 // LockKeyBytes returns the stored public lock key.
@@ -302,7 +393,7 @@ func (l *Ledger) Status(now time.Time) Report {
 		case h.LastFailed != nil && (h.LastVerified == nil || h.LastFailed.After(*h.LastVerified)):
 			st.State, st.NextDue = StateFailed, *h.LastFailed
 		case h.LastVerified == nil:
-			st.State, st.NextDue = StateNever, l.Created
+			st.State, st.NextDue = StateNever, l.epochStart()
 		default:
 			st.NextDue = h.LastVerified.Add(interval)
 			switch {

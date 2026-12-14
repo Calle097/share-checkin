@@ -311,6 +311,85 @@ func TestNewRejectsBadInput(t *testing.T) {
 	}
 }
 
+func TestRecordKit(t *testing.T) {
+	l, _, _ := fixture(t)
+	l.RecordKit("aa", `C:\kits\a.sckit`, 1, t0)
+	l.RecordKit("bb", `C:\kits\b.sckit`, 1, t0)
+	l.RecordKit("aa", `D:\moved\a.sckit`, 1, t0.Add(day))
+	if len(l.Kits) != 2 || l.Kits[0].Path != `D:\moved\a.sckit` || !l.Kits[0].Locked.Equal(t0) {
+		t.Fatalf("kits = %+v", l.Kits)
+	}
+}
+
+func TestAdvance(t *testing.T) {
+	l, shares, _ := fixture(t)
+	c, _ := l.IssueChallenge(1, t0)
+	l.Verify(1, answer(t, shares[0], c), t0)
+	l.RecordKit("aa", "a.sckit", 1, t0)
+	l.RecordKit("bb", "b.sckit", 1, t0)
+	oldLock, oldFP := l.LockKey, l.SecretCheck
+
+	// A fresh split for epoch 2, with holder 2 removed and one added.
+	secret := make([]byte, 32)
+	rand.Read(secret)
+	id, _ := l.SetIDBytes()
+	parts, _ := shamir.Split(secret, 3, 2)
+	var keys []checkin.Key
+	for _, p := range parts {
+		s := share.Share{SetID: id, Epoch: 2, Threshold: 2, Total: 3, Index: p.X}
+		copy(s.Value[:], p.Y)
+		k, _ := checkin.DeriveKey(s)
+		keys = append(keys, k)
+	}
+	fp, _ := checkin.SecretFingerprint(secret, id)
+	lockKey, _ := kit.LockKey(secret, id)
+	later := t0.Add(30 * day)
+	labels := []string{"Holder 1", "Holder 3", "Holder 4"}
+	if err := l.Advance(2, keys, labels, fp, lockKey, "lost USB stick", []string{"aa"}, later); err != nil {
+		t.Fatal(err)
+	}
+
+	if l.Epoch != 2 || l.Total != 3 || l.LockKey == oldLock || l.SecretCheck == oldFP {
+		t.Fatalf("ledger not advanced: epoch %d, total %d", l.Epoch, l.Total)
+	}
+	if !l.Created.Equal(t0) || !l.EpochStarted.Equal(later) {
+		t.Errorf("created %v, epoch started %v", l.Created, l.EpochStarted)
+	}
+	if got := strings.Join(l.Labels(), ","); got != "Holder 1,Holder 3,Holder 4" {
+		t.Errorf("labels = %s", got)
+	}
+	if len(l.Retired) != 1 || l.Retired[0].Epoch != 1 || l.Retired[0].Reason != "lost USB stick" ||
+		strings.Join(l.Retired[0].Holders, ",") != "Holder 1,Holder 2,Holder 3" {
+		t.Errorf("retired = %+v", l.Retired)
+	}
+	if l.Kits[0].Epoch != 2 || l.Kits[1].Epoch != 1 {
+		t.Errorf("kit epochs = %d, %d; want 2 (re-wrapped) and 1 (not)", l.Kits[0].Epoch, l.Kits[1].Epoch)
+	}
+	// Everyone starts the new epoch unchecked, due from the reshare date.
+	r := l.Status(later)
+	for _, h := range r.Holders {
+		if h.State != StateNever || !h.NextDue.Equal(later) {
+			t.Errorf("holder %d: %q, due %v", h.Index, h.State, h.NextDue)
+		}
+	}
+	// The ledger still saves and loads.
+	path := filepath.Join(t.TempDir(), "ledger.json")
+	if err := l.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatal(err)
+	}
+	// An invalid advance leaves the ledger alone.
+	before := *l
+	if err := l.Advance(9, keys, labels, fp, lockKey, "", nil, later); err == nil {
+		t.Error("threshold above total accepted")
+	}
+	if l.Epoch != before.Epoch || l.LockKey != before.LockKey {
+		t.Error("a failed advance changed the ledger")
+	}
+}
+
 func TestCalendar(t *testing.T) {
 	l, shares, _ := fixture(t)
 	l.Holders[0].Label = "Holder 1; the family, etc."

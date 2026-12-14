@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -286,6 +288,162 @@ func TestLockAndUnlock(t *testing.T) {
 			t.Errorf("%s: succeeded, want an error", name)
 		} else if errOut == "" {
 			t.Errorf("%s: no error message", name)
+		}
+	}
+}
+
+func shareFile(dir string, i int) string {
+	return filepath.Join(dir, "shares", "share-"+strconv.Itoa(i)+".txt")
+}
+
+// checkIn runs a check-in for a holder, answering with the given share file,
+// and reports whether it passed.
+func checkIn(t *testing.T, ledgerPath string, holder int, sharePath string) bool {
+	t.Helper()
+	h := strconv.Itoa(holder)
+	challenge := challengeRE.FindString(mustCLI(t, "challenge", "-ledger", ledgerPath, "-holder", h))
+	m := codeRE.FindStringSubmatch(mustCLI(t, "answer", "-share", sharePath, "-challenge", challenge))
+	return strings.Contains(mustCLI(t, "verify", "-ledger", ledgerPath, "-holder", h, "-code", m[1]), "Passed")
+}
+
+func TestReshare(t *testing.T) {
+	setClock(t, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
+	base := t.TempDir()
+	dir := filepath.Join(base, "set")
+	mustCLI(t, "split", "-out", dir, "-labels", "Holder A,Holder B,Holder C")
+	ledgerPath := filepath.Join(dir, "ledger.json")
+
+	src, files := makeFiles(t)
+	kitA := filepath.Join(base, "a.sckit")
+	kitB := filepath.Join(base, "b.sckit")
+	mustCLI(t, "lock", "-ledger", ledgerPath, "-out", kitA, filepath.Join(src, "family"), filepath.Join(src, "single.txt"))
+	mustCLI(t, "lock", "-ledger", ledgerPath, "-out", kitB, filepath.Join(src, "single.txt"))
+	// A copy made before the reshare, which the ledger doesn't know about,
+	// and one that is passed with -kit.
+	oldCopy := filepath.Join(base, "old-copy.sckit")
+	extra := filepath.Join(base, "extra.sckit")
+	data, _ := os.ReadFile(kitA)
+	os.WriteFile(oldCopy, data, 0o600)
+	os.WriteFile(extra, data, 0o600)
+	os.Remove(kitB) // a recorded kit that has gone missing
+
+	newDir := filepath.Join(base, "epoch2")
+	out := mustCLI(t, "reshare", "-ledger", ledgerPath, "-out", newDir,
+		"-remove", "2", "-add", "Holder D", "-reason", "lost USB stick", "-kit", extra,
+		shareFile(dir, 1), shareFile(dir, 3))
+	for _, want := range []string{"from epoch 1 to epoch 2", "Any 2 of 3", "share-1  Holder A",
+		"share-2  Holder C", "share-3  Holder D", "re-wrapped for the new shares: 2", "NOT re-wrapped (not found): " + kitB} {
+		if !strings.Contains(out, want) {
+			t.Errorf("reshare output lacks %q:\n%s", want, out)
+		}
+	}
+
+	unlockWith := func(kitPath string, shares ...string) error {
+		args := append([]string{"unlock", "-kit", kitPath, "-out", filepath.Join(t.TempDir(), "out")}, shares...)
+		_, errOut, code := cli(t, args...)
+		if code != 0 {
+			return errors.New(errOut)
+		}
+		return nil
+	}
+	// New shares open the re-wrapped kits, with the right contents.
+	restored := filepath.Join(t.TempDir(), "restored")
+	mustCLI(t, "unlock", "-kit", kitA, "-out", restored, shareFile(newDir, 1), shareFile(newDir, 3))
+	for name, want := range files {
+		if got, _ := os.ReadFile(filepath.Join(restored, filepath.FromSlash(name))); !bytes.Equal(got, want) {
+			t.Errorf("%s: wrong contents after the reshare", name)
+		}
+	}
+	if err := unlockWith(extra, shareFile(newDir, 2), shareFile(newDir, 3)); err != nil {
+		t.Errorf("the -kit kit was not re-wrapped: %v", err)
+	}
+	// Old shares no longer open them.
+	if err := unlockWith(kitA, shareFile(dir, 1), shareFile(dir, 3)); err == nil {
+		t.Error("old shares still open a re-wrapped kit")
+	}
+	// The documented limit: an untouched old copy still opens with old shares.
+	if err := unlockWith(oldCopy, shareFile(dir, 1), shareFile(dir, 2)); err != nil {
+		t.Errorf("old copy with old shares: %v", err)
+	}
+
+	// Check-ins: old pages fail, new ones pass.
+	if checkIn(t, ledgerPath, 1, shareFile(dir, 1)) {
+		t.Error("an old share passed a check-in")
+	}
+	if !checkIn(t, ledgerPath, 1, shareFile(newDir, 1)) {
+		t.Error("the new share failed its check-in")
+	}
+
+	// New kits use the new lock key.
+	kitC := filepath.Join(base, "c.sckit")
+	mustCLI(t, "lock", "-ledger", ledgerPath, "-out", kitC, filepath.Join(src, "single.txt"))
+	if err := unlockWith(kitC, shareFile(newDir, 2), shareFile(newDir, 3)); err != nil {
+		t.Errorf("kit locked after the reshare: %v", err)
+	}
+
+	status := mustCLI(t, "status", "-ledger", ledgerPath)
+	for _, want := range []string{"epoch 2", "Holder D", "Reshared 1 time(s)", "lost USB stick", "still on epoch 1", kitC} {
+		if !strings.Contains(status, want) {
+			t.Errorf("status lacks %q:\n%s", want, status)
+		}
+	}
+
+	// Old shares can't reshare again.
+	if _, _, code := cli(t, "reshare", "-ledger", ledgerPath, "-out", filepath.Join(base, "x"),
+		shareFile(dir, 1), shareFile(dir, 3)); code == 0 {
+		t.Error("a reshare with old shares succeeded")
+	}
+}
+
+// A reshare that fails must leave everything exactly as it was.
+func TestReshareChangesNothingOnFailure(t *testing.T) {
+	setClock(t, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
+	base := t.TempDir()
+	dir := filepath.Join(base, "set")
+	mustCLI(t, "split", "-out", dir)
+	other := filepath.Join(base, "other")
+	mustCLI(t, "split", "-out", other)
+	ledgerPath := filepath.Join(dir, "ledger.json")
+	src, _ := makeFiles(t)
+	kitA := filepath.Join(base, "a.sckit")
+	kitB := filepath.Join(base, "b.sckit")
+	mustCLI(t, "lock", "-ledger", ledgerPath, "-out", kitA, filepath.Join(src, "single.txt"))
+	mustCLI(t, "lock", "-ledger", ledgerPath, "-out", kitB, filepath.Join(src, "family"))
+
+	// Damage kit B's last chunk.
+	b, _ := os.ReadFile(kitB)
+	b[len(b)-10] ^= 1
+	os.WriteFile(kitB, b, 0o600)
+
+	snapshot := func() map[string][32]byte { return fileHashes(t, base) }
+	before := snapshot()
+	newDir := filepath.Join(base, "epoch2")
+	cases := map[string][]string{
+		"damaged kit":     {shareFile(dir, 1), shareFile(dir, 2)},
+		"other set":       {shareFile(other, 1), shareFile(other, 2)},
+		"too few shares":  {shareFile(dir, 1)},
+		"k too large":     {"-k", "4", shareFile(dir, 1), shareFile(dir, 2)},
+		"unknown holder":  {"-remove", "7", shareFile(dir, 1), shareFile(dir, 2)},
+		"too few holders": {"-remove", "1,2", shareFile(dir, 1), shareFile(dir, 2)},
+	}
+	for name, extra := range cases {
+		args := append([]string{"reshare", "-ledger", ledgerPath, "-out", newDir}, extra...)
+		if _, errOut, code := cli(t, args...); code == 0 {
+			t.Errorf("%s: reshare succeeded", name)
+		} else if name == "damaged kit" && !strings.Contains(errOut, "nothing was changed") {
+			t.Errorf("%s: error does not say nothing changed: %s", name, errOut)
+		}
+		after := snapshot()
+		if len(after) != len(before) {
+			t.Fatalf("%s: files appeared or disappeared", name)
+		}
+		for p, h := range before {
+			if after[p] != h {
+				t.Errorf("%s: %s changed", name, p)
+			}
+		}
+		if _, err := os.Stat(newDir); err == nil {
+			t.Fatalf("%s: the new shares folder was left behind", name)
 		}
 	}
 }

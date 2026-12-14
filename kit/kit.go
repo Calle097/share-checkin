@@ -263,6 +263,30 @@ func Parse(r io.Reader) (*Locked, error) {
 	return &l, nil
 }
 
+// ID identifies a kit across re-wraps: it is derived from the kit's random
+// salt, which re-wrapping keeps.
+func (l *Locked) ID() string {
+	return fmt.Sprintf("%x", l.salt[:8])
+}
+
+// headerLen is the length of the kit's header in bytes.
+func (l *Locked) headerLen() int64 {
+	return int64(len(l.prefix) + 2 + len(l.wrapped))
+}
+
+// dataKey opens the sealed data key with the unlock key.
+func (l *Locked) dataKey(key hpke.PrivateKey) ([]byte, error) {
+	rcpt, err := hpke.NewRecipient(l.enc, key, suiteKDF, suiteAEAD, []byte(hpkeInfo))
+	if err != nil {
+		return nil, ErrWrongKey
+	}
+	dk, err := rcpt.Open(l.prefix, l.wrapped)
+	if err != nil {
+		return nil, ErrWrongKey
+	}
+	return dk, nil
+}
+
 // Unlock opens the kit with the unlock key and returns a reader for the
 // contents. The reader returns ErrDamaged if anything fails to verify, so
 // callers must read to the end before trusting what they read.
@@ -270,13 +294,9 @@ func (l *Locked) Unlock(key hpke.PrivateKey) (io.Reader, error) {
 	if l.body == nil {
 		return nil, errors.New("kit: already unlocked")
 	}
-	rcpt, err := hpke.NewRecipient(l.enc, key, suiteKDF, suiteAEAD, []byte(hpkeInfo))
+	dataKey, err := l.dataKey(key)
 	if err != nil {
-		return nil, ErrWrongKey
-	}
-	dataKey, err := rcpt.Open(l.prefix, l.wrapped)
-	if err != nil {
-		return nil, ErrWrongKey
+		return nil, err
 	}
 	defer clear(dataKey)
 	g, err := payloadCipher(dataKey, l.salt)

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	mrand "math/rand/v2"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"share-checkin/share"
@@ -231,6 +233,84 @@ func TestWriterRules(t *testing.T) {
 	}
 	if _, err := NewWriter(io.Discard, []byte("not a key"), k.header); err == nil {
 		t.Error("bad lock key accepted")
+	}
+}
+
+// keysFor derives the keys of a fresh secret for an existing set.
+func keysFor(t *testing.T, setID [share.SetIDSize]byte, epoch uint32) keys {
+	t.Helper()
+	k := keys{secret: make([]byte, 32), header: Header{SetID: setID, Epoch: epoch}}
+	rand.Read(k.secret)
+	var err error
+	if k.lock, err = LockKey(k.secret, setID); err != nil {
+		t.Fatal(err)
+	}
+	if k.unlock, err = UnlockKey(k.secret, setID); err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func TestRewrap(t *testing.T) {
+	old := newKeys(t)
+	next := keysFor(t, old.header.SetID, 2)
+	data := testData(3*ChunkSize+5, 7)
+	original := lock(t, old, data, 1<<20)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.sckit")
+	os.WriteFile(path, original, 0o600)
+
+	tmp, err := RewrapToTemp(path, old.unlock, next.lock, next.header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewrapped, _ := os.ReadFile(tmp)
+	if now, _ := os.ReadFile(path); !bytes.Equal(now, original) {
+		t.Fatal("the original was changed")
+	}
+	got, err := unlock(rewrapped, next.unlock)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("the new key can't open the re-wrapped kit: %v", err)
+	}
+	if _, err := unlock(rewrapped, old.unlock); !errors.Is(err, ErrWrongKey) {
+		t.Fatalf("old key on the re-wrapped kit: error = %v, want ErrWrongKey", err)
+	}
+	a, _ := Parse(bytes.NewReader(original))
+	b, _ := Parse(bytes.NewReader(rewrapped))
+	if b.Header != next.header || a.ID() != b.ID() {
+		t.Errorf("header %+v, IDs %s and %s", b.Header, a.ID(), b.ID())
+	}
+	if !bytes.Equal(original[a.headerLen():], rewrapped[b.headerLen():]) {
+		t.Error("the encrypted chunks changed")
+	}
+	os.Remove(tmp)
+
+	// Failures write nothing.
+	damaged := bytes.Clone(original)
+	damaged[len(damaged)-30] ^= 1
+	badPath := filepath.Join(dir, "damaged.sckit")
+	os.WriteFile(badPath, damaged, 0o600)
+	stranger := newKeys(t)
+	cases := []struct {
+		name string
+		path string
+		key  keys
+		nh   Header
+		want error
+	}{
+		{"damaged kit", badPath, old, next.header, ErrDamaged},
+		{"wrong old key", path, next, next.header, ErrWrongKey},
+		{"other set", path, old, stranger.header, nil},
+	}
+	for _, c := range cases {
+		_, err := RewrapToTemp(c.path, c.key.unlock, next.lock, c.nh)
+		if err == nil || (c.want != nil && !errors.Is(err, c.want)) {
+			t.Errorf("%s: error = %v, want %v", c.name, err, c.want)
+		}
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 2 {
+		t.Errorf("temporary files left behind: %v", entries)
 	}
 }
 

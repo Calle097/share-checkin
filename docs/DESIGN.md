@@ -19,7 +19,7 @@ To make the split useful, it also **locks files**: anyone with the owner's ledge
 
 Kits can be unlocked with the command-line tool, or by heirs **from any holder's page in a browser** (section 6.9).
 
-**Not in this proof of concept yet:** revoking and resharing. These and other next steps are listed in section 9.
+When something changes (a holder loses their page, falls out of the picture, or a new holder is added), a **reshare** replaces the key and all shares, and old shares stop working for everything current (section 6.10). Remaining next steps are listed in section 9.
 
 ## 2. Roles
 
@@ -67,7 +67,7 @@ The checksum catches damage and typos (every single-bit flip and every one-chara
 
 The **set label** shown to people, such as `4981-3D06`, is the first 4 bytes of the set ID in hex. Owner and holder compare it at handover.
 
-## 6. The check-in protocol
+## 6. How it works
 
 ### 6.1 Check key
 
@@ -230,6 +230,41 @@ All of this runs in the engine, using the same `recovery` and `kit` code as the 
 
 **Limits:** a kit of up to about 330 MB. Large kits take a few seconds, because the engine runs without the processor's AES instructions.
 
+### 6.10 Revoking and resharing
+
+**Purpose:** replace a lost or untrusted share, remove or add holders, or change *k*, so that **old shares stop opening anything current**.
+
+```
+share-checkin reshare -ledger ledger.json -out new-folder [-remove 2] [-add "Holder 4"] [-k 3]
+                      [-kit extra.sckit] [-reason "lost USB stick"]  <k current share files>
+```
+
+**Steps:**
+
+1. Rebuild the current secret from *k* shares of the current epoch, and check it against the ledger's fingerprint.
+2. Make a **brand-new random secret** for epoch *e* + 1 and split it for the new holder list and threshold. The set ID stays the same; the epoch number goes up. Holders keep their labels; numbering follows the new list.
+3. **Kits.** `lock` records every kit it makes in the ledger, with its path and an ID derived from the kit's salt. The reshare takes every recorded kit of the current epoch, plus any named with `-kit`. Each one is **fully verified** and a **re-wrapped** copy is prepared next to it:
+   - the encrypted chunks are copied byte for byte;
+   - only the 48-byte sealed data key is re-sealed to the new lock key, and the header's epoch is updated.
+
+   No file contents are decrypted to disk or re-encrypted.
+4. **Commit, only once all of the above succeeded:**
+   - write the new shares and pages;
+   - replace each kit by renaming its re-wrapped copy over it;
+   - move the ledger to the new epoch: new check keys, lock key and fingerprint, with the old epoch kept in its history along with the reason.
+
+**Why a new secret, not a re-split of the old one.** Re-splitting the same secret (proactive refresh) makes old and new shares incompatible with each other, but *k* old shares would still rebuild the secret and open everything. With a new secret, even *k* old shares open nothing current.
+
+**Failure changes nothing.** If a share is wrong, a kit is damaged or an option is invalid, the reshare stops before the commit step. The tests check that the ledger and every kit stay byte-for-byte identical, and that no folder or temporary file is left behind. One window remains: a crash *during* the final renames could leave some kits on the new epoch while the ledger still says the old one. Nothing is lost then, since the new shares are already written, but the ledger needs repair, which this proof of concept doesn't automate.
+
+**The limits of revocation without a server:**
+- Copies of a kit made before the reshare (backups, copies given to holders) are untouched and **still open with the old shares**. The tool says so, lists recorded kits it couldn't find, and tells holders to destroy old pages and printed copies.
+- Only the copies the owner controls can be revoked. This is inherent to any offline design.
+
+**Holder-facing versioning.** Pages, share files and check-in messages show the epoch as a **version number**, and say "if you are given a newer version, destroy this one". After a reshare, old pages fail check-ins, because the check keys are new.
+
+**A reshare needs *k* current holders,** the same quorum as unlocking (section 7.6). That is why check-ins matter: they tell you while you still have *k*.
+
 ## 7. Security analysis
 
 ### 7.1 What a check-in proves
@@ -274,7 +309,13 @@ The design's defences:
 
 **Residual risk:** a holder who is persuaded to open a fake page sent by a scammer. Only the habits above protect against that.
 
-### 7.6 Implementation limits
+### 7.6 Who can reshare, and the lockout risk
+
+- **No new power.** Resharing needs *k* current shares, exactly like unlocking, so it gives nobody power they didn't already have. Someone able to force a reshare could just as well force an unlock.
+- **One new risk: lockout.** Without resharing, an attacker with *k* shares can *read* the kits, but the holders' own shares keep working. With resharing, an attacker who also has *write access* to the owner's kit files and ledger could reshare and lock the owner out. Anyone with that write access could already delete or ransom the files, so the added harm is small, and an **offline backup of the kits** (still openable with the current shares) cancels it.
+- **Exposure during a reshare.** During a reshare, *k* shares and both secrets are on one computer, and new pages have to be handed out. Reshares should be rare: for a lost share or a changed holder list, not routine.
+
+### 7.7 Implementation limits
 
 - **Memory:** Go can't reliably wipe secrets from memory, and on Windows the page file and hibernation file add risk. Buffers are cleared where practical (`clear`), as a best effort only.
 - **Files:** in this proof of concept, the ledger and the share files are plain files.
@@ -307,18 +348,25 @@ The code is checked against outside references, not only against itself:
   - switches to the good kit and unlocks.
 
   The SHA-256 of the zip the page offers must equal that of the archive that was locked.
+- **Resharing:**
+  - re-wrapped kits open with the new shares (with the original contents) and not with the old ones;
+  - an untouched pre-reshare copy still opens with old shares (the documented limit);
+  - old pages fail check-ins and new ones pass;
+  - new kits use the new lock key, and old shares can't reshare again;
+  - missing and `-kit` kits are handled;
+  - a damaged kit, another set's shares, too few shares or bad options leave every file byte-for-byte unchanged.
 - **Recovery logic and names:** every combination of shares; mixed sets, epochs and duplicates; another set's kit. A table of portable and non-portable file names, and archive checks that reject such names on every system, not just the one running the tests.
 
 ## 9. Not built yet
 
-1. **Revoking and resharing:** a new random key for a new epoch, new shares, and old shares retired. Stored files' keys are re-wrapped, not re-encrypted. Old copies made before a reshare still open with old shares, and the tool must say so.
-2. **Encrypted ledger.**
-3. **Email automation (optional):** the tool sends challenge emails and reads replies by itself (SMTP is in Go's standard library; IMAP is not). Points to design:
+1. **Encrypted ledger,** and **rebuilding a lost ledger from k shares.** The secret determines the lock key, check keys and fingerprint, so a lost ledger can be recreated (except its history).
+2. **Email automation (optional):** the tool sends challenge emails and reads replies by itself (SMTP is in Go's standard library; IMAP is not). Points to design:
    - Your email account and its login become part of the setup.
    - Replies are parsed for a 6-digit code only.
    - Automation must not weaken the "digits only, no links" habit.
    - An alternative is a "mailbox" relay that only passes challenges and codes, holds no secrets, and can disappear without losing anything.
-4. **Signed kits:** sign kits with an owner key (ML-DSA) so heirs can tell a kit really came from the owner.
+3. **Signed kits:** sign kits with an owner key (ML-DSA) so heirs can tell a kit really came from the owner.
+4. **Handing over kits with pages:** give every holder a copy of the kit together with their page, so heirs always know where it is. This is safe, because a kit needs *k* shares.
 5. **Offering the check-in to ReMemory,** an existing open-source tool that already covers the rest of the emergency-kit idea.
 
 ## 10. Open questions

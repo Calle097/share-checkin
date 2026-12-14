@@ -12,6 +12,32 @@ A check-in takes a minute. You give the holder a 10-digit number, their share tu
 
 It also locks files with the split key. **Locking needs no shares,** only the public lock key in your ledger. **Unlocking needs any *k* shares,** and heirs can do it from any holder's page in a browser, with no program to install. The encryption is post-quantum: a hybrid of ML-KEM-768 and X25519.
 
+## What it's for
+
+Keeping your most important files safe for years, so that:
+
+1. **Nobody can open them alone:** not a thief, not any single person you trusted, and there's no password to guess.
+2. **They can still be opened when it matters:** by you if your computer dies, or by your family if something happens to you.
+3. **You find out early if that's at risk** (check-ins), **and can fix it** (resharing).
+
+Most tools do 1 and 2 on the day you set them up, then quietly decay. Point 3 is what this project adds.
+
+**The pieces:**
+
+| Piece | What it is | Who has it |
+|---|---|---|
+| The key | Random, never stored whole. Split into *n* shares; any *k* rebuild it. | Nobody |
+| A holder's page | One offline HTML file (plus a printable backup) for check-ins and for recovery | Each holder |
+| A kit | Your files, locked. Useless without *k* shares, so safe to store anywhere: cloud, USB, or a copy with each holder | Anywhere |
+| The ledger | Who holds what, check-in history and the public lock key. Needed for check-ins, locking and resharing, **not** for recovery. | You |
+
+**A split's life:**
+
+1. **Set up once:** split, hand out pages in person, check in at the handover, lock your files.
+2. **Over time:** lock new kits whenever you like (no shares needed), and check in yearly.
+3. **When something changes:** a lost page, a falling-out, a new person. Reshare with *k* holders: new pages, kits re-wrapped, old pages dead.
+4. **Recovery:** any holder's page plus *k − 1* other holders' pages and the kit gives back the files, in a browser, offline.
+
 ## Why
 
 Splitting a key with Shamir's secret sharing is a well-known way to back up something important without trusting any single person or place. Tools like [ReMemory](https://github.com/eljojo/rememory) already do this well.
@@ -50,6 +76,9 @@ share-checkin calendar  -ledger demo/ledger.json -out checkins.ics
 
 share-checkin lock      -ledger demo/ledger.json -out family.sckit some-folder some-file.pdf
 share-checkin unlock    -kit family.sckit -out restored demo/shares/share-1.txt demo/shares/share-3.html
+
+share-checkin reshare   -ledger demo/ledger.json -out demo2 -remove 2 -add "Holder 4" \
+                        demo/shares/share-1.txt demo/shares/share-3.txt
 ```
 
 (Use the number and code your own run prints.) `split` writes, for each holder, `share-N.html` (their check-in page) and `share-N.txt` (a printable backup). Open `demo/shares/share-2.html` in a browser to see what a holder sees.
@@ -80,6 +109,8 @@ In real use, each share would be handed to its holder in person and then deleted
 
 Nothing leaves the computer.
 
+**Resharing:** `reshare` takes *k* current shares and makes a brand-new key with the new holder list. It re-wraps every kit the ledger knows about (plus any you name with `-kit`), so the old shares stop opening them. It verifies everything first, and if anything is wrong it changes nothing. Copies of a kit made *before* the reshare still open with the old shares, so holders should destroy old pages and old kit copies. The tool says so, and shows each page's version number.
+
 ## Status
 
 **Done: the Go core**
@@ -106,11 +137,16 @@ Nothing leaves the computer.
   - unlock and download the files as a zip;
   - everything in the browser, offline, using the same Go recovery code as the command line.
 - **One set of file-name rules** that keeps kits restorable on Windows, macOS and Linux.
+- **Revoking and resharing:**
+  - a new key and new shares for a new holder list or threshold;
+  - recorded kits re-wrapped so old shares stop opening them;
+  - version numbers on pages;
+  - all-or-nothing on failure.
 
 **Next**
 
-- [ ] Revoking and resharing (a new key epoch)
-- [ ] Encrypting the ledger
+- [ ] Encrypting the ledger, and rebuilding a lost ledger from *k* shares
+- [ ] Handing every holder a copy of the kit together with their page
 - [ ] Optional email automation: send challenges and read the replies
 - [ ] Offering the check-in design to ReMemory
 
@@ -137,6 +173,9 @@ The tests check the code against outside references, not just against itself:
   - status rules and calendar output
   - the full flow end to end
 - **The holder page in a real browser:** a test opens a generated page in headless Chrome (or Edge), types challenges into it and presses the button. The page must show exactly the codes the Go code computes, and must reject mistyped numbers. If no browser is found, the test is skipped.
+- **Resharing:**
+  - after a reshare, new shares open the kits and old ones don't, old pages fail check-ins and new ones pass;
+  - a failed reshare (damaged kit, wrong shares, bad options) leaves every file byte-for-byte unchanged.
 - **Recovery in a real browser:** a test plays an heir.
   - It loads a damaged kit, tries a share from another set and a mistyped code, then adds the missing share as a file.
   - It checks that the damaged kit is refused, then unlocks the good one.
@@ -159,6 +198,7 @@ The tests check the code against outside references, not just against itself:
   - Check-ins use only SHA-256, HMAC and HKDF, plus Shamir sharing, which is secure without assumptions about computing power.
   - Kits use a hybrid KEM (ML-KEM-768 + X25519) that stays secure as long as either half does.
 - **Anyone with the lock key can make a kit,** so unlock treats kit contents as untrusted. Signing kits is a possible later step.
+- **Resharing needs *k* shares,** like unlocking, so it gives nobody new power. Someone with *k* shares *and* write access to your files could reshare to lock you out; an offline backup of your kits covers that. See [the design](docs/DESIGN.md#76-who-can-reshare-and-the-lockout-risk).
 - **The key is always 256 random bits,** never a password. The check keys are safe to store only because of this.
 - **A stolen ledger** reveals who the holders are and lets the thief fake passing check-ins, but not recover any share. Keep it private. Encrypting it is planned.
 - **The biggest real-world risk is phishing:** a scammer posing as you and sending holders a fake page. The rules built into the messages and share files (only ever read back a code; no links or files; pages handed over in person) are explained in [the design](docs/DESIGN.md#75-phishing-the-main-risk).

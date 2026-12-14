@@ -100,7 +100,8 @@ func TestPageContent(t *testing.T) {
 	doc := generateOrSkip(t, s, "")
 	for _, want := range []string{
 		"Proof of concept",
-		"set A0A1-A2A3 · share 2 of 3",
+		"set A0A1-A2A3 · version 1 · share 2 of 3",
+		"newer version, destroy this one",
 		"Nobody, including the person who gave you this page",
 		"Recover the locked files",
 		"this set needs 2 shares in all",

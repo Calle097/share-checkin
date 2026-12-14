@@ -5,14 +5,15 @@
 <meta http-equiv="Content-Security-Policy" content="{{.CSP}}">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Share check-in · set {{.SetLabel}} · share {{.Index}} of {{.Total}}</title>
+<title>Share check-in · set {{.SetLabel}} · version {{.Epoch}} · share {{.Index}} of {{.Total}}</title>
 <style>{{.Style}}</style>
 </head>
 <body>
 <main>
 <p class="poc">Proof of concept: do not use for real secrets.</p>
 <h1>Share check-in</h1>
-<p class="meta">Set <strong>{{.SetLabel}}</strong> · share {{.Index}} of {{.Total}} · any {{.Threshold}} shares rebuild the key</p>
+<p class="meta">Set <strong>{{.SetLabel}}</strong> · version {{.Epoch}} · share {{.Index}} of {{.Total}} · any {{.Threshold}} shares rebuild the key</p>
+<p class="meta-note">If you are given a page with a newer version, destroy this one.</p>
 
 <section class="warning" aria-labelledby="warning-title">
 <h2 id="warning-title">Read this first</h2>

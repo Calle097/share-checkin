@@ -53,6 +53,7 @@ type pageData struct {
 	Index     int
 	Total     int
 	Threshold int
+	Epoch     int
 	ShareText string
 	Engine    string // base64 of the WebAssembly module
 	Style     template.CSS
@@ -100,6 +101,7 @@ func generate(s share.Share, extraScript string) ([]byte, error) {
 		Index:     int(s.Index),
 		Total:     int(s.Total),
 		Threshold: int(s.Threshold),
+		Epoch:     int(s.Epoch),
 		ShareText: s.Text(),
 		Engine:    base64.StdEncoding.EncodeToString(engine),
 		Style:     template.CSS(styleCSS),

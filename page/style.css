@@ -5,7 +5,8 @@ main { max-width: 36rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
 h1 { margin: 0.25rem 0; font-size: 1.8rem; }
 h2 { margin: 0 0 0.5rem; font-size: 1.1rem; }
 .poc { margin: 0; font-size: 0.85rem; opacity: 0.75; }
-.meta { margin-top: 0; }
+.meta { margin: 0; }
+.meta-note { margin: 0.25rem 0 0; font-size: 0.9rem; opacity: 0.8; }
 .warning { margin: 1.25rem 0; padding: 1rem 1.25rem; border-left: 6px solid var(--warn-border); background: var(--warn-bg); border-radius: 6px; }
 .warning p { margin: 0.5rem 0; }
 form { display: grid; gap: 0.6rem; margin-top: 1.5rem; }

@@ -22,9 +22,13 @@ var (
 	ErrMixedShares = errors.New("recovery: the shares are from different sets")
 	// ErrDuplicateShare is returned when the same share is given twice.
 	ErrDuplicateShare = errors.New("recovery: the same share was given twice")
-	// ErrWrongSet is returned when the shares belong to a different set (or
-	// epoch) than the kit.
+	// ErrWrongSet is returned when the shares belong to a different set than
+	// the kit.
 	ErrWrongSet = errors.New("recovery: the shares are for a different set than the kit")
+	// ErrWrongVersion is returned when the shares and the kit belong to the
+	// same set but different epochs, for example old pages and a kit that a
+	// reshare has re-wrapped.
+	ErrWrongVersion = errors.New("recovery: the shares are a different version of the set than the kit")
 	// ErrTooLarge is returned for kits over the proof of concept's size limit.
 	ErrTooLarge = errors.New("recovery: the kit is larger than this proof of concept handles")
 )
@@ -68,9 +72,13 @@ func OpenKit(kitData io.Reader, secret []byte, s share.Share) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.SetID != locked.Header.SetID || s.Epoch != locked.Header.Epoch {
-		return nil, fmt.Errorf("%w: the shares are for set %s (epoch %d), the kit is for set %s (epoch %d)",
-			ErrWrongSet, s.SetLabel(), s.Epoch, share.SetLabel(locked.Header.SetID), locked.Header.Epoch)
+	if s.SetID != locked.Header.SetID {
+		return nil, fmt.Errorf("%w: the shares are for set %s, the kit for set %s",
+			ErrWrongSet, s.SetLabel(), share.SetLabel(locked.Header.SetID))
+	}
+	if s.Epoch != locked.Header.Epoch {
+		return nil, fmt.Errorf("%w: the shares are version %d, the kit is version %d; after a reshare, use the newest shares",
+			ErrWrongVersion, s.Epoch, locked.Header.Epoch)
 	}
 	key, err := kit.UnlockKey(secret, s.SetID)
 	if err != nil {
