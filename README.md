@@ -60,7 +60,7 @@ All the code here was written from scratch on Go's standard library. The researc
 
 What "proof of concept" means here:
 - **Purpose:** to show that the idea works end to end and to explore its design and security trade-offs, not to be used.
-- **Not audited.** Nobody independent has reviewed the cryptography or the code.
+- **Not audited.** No cryptographer or security professional has reviewed the cryptography or the code. An independent review by separate AI reviewers was done once the features were complete, and everything it found was fixed and, where possible, covered by a test ([details](docs/DESIGN.md#8-testing)). That review is not an audit.
 - **Formats will change.** Shares, kits and ledgers from one version may not open in the next.
 - **Rough edges are expected:** a command-line tool with minimal polish, files only kept in memory up to 256 MB, and no installer or releases.
 - **Tested** on Windows 11 with Go 1.27 and Chrome. Other systems should work but haven't been tried.
@@ -105,7 +105,7 @@ share-checkin reshare   -ledger demo/ledger.json -out demo2 -remove 2 -add "Hold
 share-checkin rebuild-ledger -out demo-rebuilt -kit family.sckit demo2/shares/share-1.txt demo2/shares/share-2.txt
 ```
 
-The ledger is encrypted with the key file `split` creates (`ledger-key.txt`). Commands take it with `-key` or from `SHARE_CHECKIN_KEY`. In real use, move the key file away from the ledger: a USB stick, a password manager or a printout.
+The ledger is encrypted with the key file `split` creates (`ledger-key.txt`). Commands take it with `-key` or from `SHARE_CHECKIN_KEY`. In real use, move the key file away from the ledger: a USB stick, a password manager or a printout. When a key is given, an unencrypted ledger is refused, since it may have been swapped in. An old copy of the ledger from before a reshare is refused too, so a restored backup can't bring the revoked shares back.
 
 **Check-ins by email (optional):**
 
@@ -117,7 +117,7 @@ share-checkin email-send   -ledger demo/ledger.json     # challenges to everyone
 share-checkin email-check  -ledger demo/ledger.json     # reads replies, verifies the codes
 ```
 
-The emails are plain text with no links or attachments. The inbox is opened read-only. A reply only counts if it answers that check-in, comes from the holder's address and contains exactly one code; anything unclear is left for you, without using up an attempt. The email channel doesn't have to be trusted: a code can only be computed from the holder's share. This has been tested against fake mail servers only, not real providers, and providers that require OAuth sign-in (such as Outlook.com) aren't supported.
+The emails are plain text with no links or attachments. The inbox is opened read-only. A reply only counts if it is a reply to that check-in email (a matching subject alone is not enough), comes from the holder's address and contains exactly one code standing on its own; anything unclear is left for you, without using up an attempt. A new challenge replaces an open one only once its email is sent. `email-setup -smtp-tls starttls|tls` sets how the outgoing server starts TLS, if the port doesn't say. The email channel doesn't have to be trusted: a code can only be computed from the holder's share. This has been tested against fake mail servers only, not real providers, and providers that require OAuth sign-in (such as Outlook.com) aren't supported.
 
 (Use the number and code your own run prints.) `split` writes, for each holder, `share-N.html` (their check-in page) and `share-N.txt` (a printable backup). Open `demo/shares/share-2.html` in a browser to see what a holder sees.
 
@@ -137,24 +137,24 @@ Run check-ins now. If too few holders can pass, reshare before more shares are l
 
 In real use, each share would be handed to its holder in person and then deleted from your computer. The demo keeps them together so you can play every role.
 
-`lock` only reads the files you name and writes a new kit file; it never changes or deletes your originals. `unlock` checks the whole kit before extracting anything, and always extracts into a new folder. Shares can be the text files or the holders' HTML pages.
+`lock` only reads the files you name and writes a new kit file; it never changes or deletes your originals, and it never overwrites. If a folder holds something it can't include (such as a link), it stops and says so; `-allow-skipped` locks the rest anyway. `unlock` checks the whole kit before extracting anything, and always extracts into a new folder. Shares can be the text files or the holders' HTML pages.
 
 **Handing over:** `handover` prepares one folder per holder, ready for a USB stick, containing:
 - their page and printable share;
 - a verified copy of every current kit;
 - `READ-ME-FIRST.txt`, a plain-language note for the holder and for whoever might one day need to recover.
 
-So whoever needs to recover always has the kits next to the pages. Before writing anything, it checks that each share is that holder's *current* one. The ledger remembers which kits each holder has, and `status` shows who is missing a newer kit.
+So whoever needs to recover always has the kits next to the pages. Before writing anything, it checks that every share file it copies, page and text file alike, is that holder's *current* one. The ledger remembers which kits each holder has, and `status` shows who is missing a newer kit.
 
 **Unlocking in a browser:** open any holder's page and expand **Recover the locked files**. Then:
 
 1. Choose the kit.
-2. Add the other holders' pages or share files, or type a code from a printed copy.
+2. Add the other holders' pages or share files, or type a code from a printed copy. **Remove the added shares** starts over if a wrong one was added.
 3. Press **Unlock**, and download the files as a zip.
 
 Nothing leaves the computer.
 
-**Resharing:** `reshare` takes *k* current shares and makes a brand-new key with the new holder list. It re-wraps every kit the ledger knows about (plus any you name with `-kit`), so the old shares stop opening them. It verifies everything first, and if anything is wrong it changes nothing. Copies of a kit made *before* the reshare still open with the old shares, so holders should destroy old pages and old kit copies. The tool says so, and shows each page's version number.
+**Resharing:** `reshare` takes *k* current shares and makes a brand-new key with the new holder list. It re-wraps every kit the ledger knows about (plus any you name with `-kit`), so the old shares stop opening them. It verifies everything first, and if anything is wrong, even halfway through replacing the kits, it puts everything back and changes nothing. Copies of a kit made *before* the reshare still open with the old shares, so holders should destroy old pages and old kit copies. The tool says so, and shows each page's version number.
 
 ## What's built
 
@@ -235,9 +235,10 @@ The tests check the code against outside references, not just against itself:
 - **Email check-ins,** against fake SMTP and IMAP servers that run inside the tests:
   - TLS is required, and the inbox is never written to;
   - a correct reply with the original quoted passes;
-  - an ambiguous reply uses no attempt;
+  - an ambiguous reply, a reply too large to read and a new email with the right subject use no attempt;
   - a DMARC-failing forgery and a stranger's reply are ignored;
-  - no reply is read twice.
+  - a failed send leaves the open check-in alone, and no reply is read twice;
+  - set labels, dates, times and styles in replies are never taken for the code, and the check-in email itself contains no code-like number.
 - **Handover:**
   - bundles hold byte-identical copies of the shares, pages and kits;
   - what is in two bundles is enough to recover;
@@ -249,10 +250,11 @@ The tests check the code against outside references, not just against itself:
 - **Rebuilding a lost ledger:** from two shares of a 2-of-4 set, the *other* two holders pass check-ins with their untouched pages, and kits still lock and unlock.
 - **Resharing:**
   - after a reshare, new shares open the kits and old ones don't, old pages fail check-ins and new ones pass;
-  - a failed reshare (damaged kit, wrong shares, bad options) leaves every file byte-for-byte unchanged.
+  - a failed reshare (damaged kit, wrong shares, bad options, or a rename failing halfway through) leaves every file byte-for-byte unchanged;
+  - an old copy of the ledger is refused.
 - **Recovery in a real browser:** a test plays an heir.
   - It loads a damaged kit, tries a share from another set and a mistyped code, then adds the missing share as a file.
-  - It checks that the damaged kit and a forged kit are both refused, then unlocks the good one.
+  - It checks that the damaged kit and a forged kit are both refused, starts over, types the missing share in over several lines, then unlocks the good one.
   - The zip the page offers must match the locked archive byte for byte (by SHA-256).
 - **Page lockdown:** every inline script and style must be allowed by hash, and nothing may load from outside.
 - **Kits:**

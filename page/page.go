@@ -87,8 +87,13 @@ func generate(s share.Share, extraScript string) ([]byte, error) {
 	csp := "default-src 'none'; script-src 'wasm-unsafe-eval'"
 	var js []template.JS
 	for _, sc := range scripts {
-		if strings.Contains(strings.ToLower(sc), "</script") {
-			return nil, fmt.Errorf("page: a script contains </script")
+		// Any of these inside a script element can end it early or change
+		// how the rest of the page is parsed.
+		lower := strings.ToLower(sc)
+		for _, bad := range []string{"</script", "<script", "<!--"} {
+			if strings.Contains(lower, bad) {
+				return nil, fmt.Errorf("page: a script contains %s", bad)
+			}
 		}
 		csp += " " + hashSource(sc)
 		js = append(js, template.JS(sc))

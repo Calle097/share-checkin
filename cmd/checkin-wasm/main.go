@@ -29,6 +29,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"syscall/js"
 
 	"share-checkin/checkin"
@@ -94,9 +95,18 @@ func parseShare(_ js.Value, args []js.Value) any {
 	if len(args) != 1 || args[0].Type() != js.TypeString {
 		return failure("parseShare: expected text", false)
 	}
-	s, err := share.ParseFile(args[0].String())
+	// A share code typed by hand may be split over several lines; try it
+	// as one code first, then as a file or page that contains one.
+	text := args[0].String()
+	s, err := share.ParseText(text)
 	if err != nil {
-		return failure(err.Error(), false)
+		var fileErr error
+		if s, fileErr = share.ParseFile(text); fileErr != nil {
+			if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(text)), share.TextPrefix) {
+				err = fileErr // it didn't even look like a code
+			}
+			return failure(err.Error(), false)
+		}
 	}
 	m := shareInfo(s)
 	m["text"] = s.Text()

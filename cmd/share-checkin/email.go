@@ -9,7 +9,6 @@ import (
 	"net/mail"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -75,6 +74,7 @@ func cmdEmailSetup(args []string, stdout, stderr io.Writer) error {
 	smtpAddr := fs.String("smtp", "", "outgoing server as host:port, such as smtp.example.com:587 (required)")
 	imapAddr := fs.String("imap", "", "incoming server as host:port, such as imap.example.com:993 (required)")
 	user := fs.String("user", "", "sign-in name, if it isn't your address")
+	smtpTLS := fs.String("smtp-tls", "auto", `how the outgoing server starts TLS: "starttls", "tls" (from the start), or "auto" (tls on port 465, else starttls)`)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -83,12 +83,22 @@ func cmdEmailSetup(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
+	var implicit bool
+	switch strings.ToLower(*smtpTLS) {
+	case "auto":
+		_, port, _ := net.SplitHostPort(*smtpAddr)
+		implicit = port == "465"
+	case "starttls":
+	case "tls":
+		implicit = true
+	default:
+		return fmt.Errorf(`-smtp-tls must be "auto", "starttls" or "tls", not %q`, *smtpTLS)
+	}
 	l, err := loadLedger(*ledgerPath, *keyPath)
 	if err != nil {
 		return err
 	}
-	_, port, _ := net.SplitHostPort(*smtpAddr)
-	s := mailer.Settings{From: *from, Username: *user, SMTP: *smtpAddr, IMAP: *imapAddr, SMTPImplicitTLS: port == "465"}
+	s := mailer.Settings{From: *from, Username: *user, SMTP: *smtpAddr, IMAP: *imapAddr, SMTPImplicitTLS: implicit}
 	if err := s.Validate(); err != nil {
 		return err
 	}
@@ -169,23 +179,17 @@ func cmdEmailSend(args []string, stdout, stderr io.Writer) error {
 	}
 
 	// Who gets a check-in: those named, or everyone not currently fine who
-	// isn't already waiting on an emailed challenge.
+	// isn't already in the middle of one (emailed or in person).
 	var targets []*ledger.Holder
 	var notes []string
 	if *only != "" {
-		for part := range strings.SplitSeq(*only, ",") {
-			n, err := strconv.Atoi(strings.TrimSpace(part))
-			if err != nil {
-				return fmt.Errorf("-holders: %q is not a holder number", part)
-			}
-			h, err := l.Holder(n)
-			if err != nil {
-				return err
-			}
+		if targets, err = holderList(l, *only); err != nil {
+			return err
+		}
+		for _, h := range targets {
 			if h.Email == "" {
 				return fmt.Errorf("%s has no email address; set one with holder-email", h.Label)
 			}
-			targets = append(targets, h)
 		}
 	} else {
 		report := l.Status(now())
@@ -195,8 +199,10 @@ func cmdEmailSend(args []string, stdout, stderr io.Writer) error {
 			case st.State == ledger.StateOK:
 			case h.Email == "":
 				notes = append(notes, fmt.Sprintf("%s is due but has no email address (holder-email sets one).", h.Label))
-			case st.Emailed && now().Sub(h.Pending.Issued) < ledger.ChallengeLifetime:
+			case st.Pending && st.Emailed:
 				notes = append(notes, fmt.Sprintf("%s already has an emailed check-in waiting for a reply.", h.Label))
+			case st.Pending:
+				notes = append(notes, fmt.Sprintf("%s has an open in-person check-in; finish it with verify, or name them with -holders to email a new one.", h.Label))
 			default:
 				targets = append(targets, h)
 			}
@@ -206,20 +212,25 @@ func cmdEmailSend(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintln(stdout, banner)
 	sent := 0
 	for _, h := range targets {
-		c, err := l.IssueChallenge(h.Index, now())
+		// The challenge replaces any open one only once the email is sent,
+		// so a failed send leaves the holder's current check-in as it was.
+		c, err := l.PrepareChallenge(h.Index)
 		if err != nil {
 			return err
 		}
 		msg := mailer.Message{To: h.Email, Subject: emailSubject(l, h), Body: emailBody(l, h, c), MessageID: mailer.NewMessageID(s.From)}
 		if err := mailer.Send(s, pass, msg); err != nil {
 			fmt.Fprintf(stdout, "Could not email %s (%s): %v\n", h.Label, h.Email, err)
-		} else {
-			if err := l.MarkEmailed(h.Index, msg.MessageID, now()); err != nil {
-				return err
-			}
-			fmt.Fprintf(stdout, "Emailed a check-in to %s (%s).\n", h.Label, h.Email)
-			sent++
+			continue
 		}
+		if err := l.OpenChallenge(h.Index, c, now()); err != nil {
+			return err
+		}
+		if err := l.MarkEmailed(h.Index, msg.MessageID, now()); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Emailed a check-in to %s (%s).\n", h.Label, h.Email)
+		sent++
 		// Save after every holder, so what was sent is never forgotten.
 		if err := l.Save(*ledgerPath); err != nil {
 			return err
@@ -278,24 +289,19 @@ func cmdEmailCheck(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	sort.SliceStable(replies, func(i, j int) bool { return replies[i].Date.Before(replies[j].Date) })
+	// In the order the server received them, not the senders' own dates.
+	sort.SliceStable(replies, func(i, j int) bool { return replies[i].When().Before(replies[j].When()) })
 
 	fmt.Fprintln(stdout)
 	read := 0
+	verifyHint := func(h *ledger.Holder) {
+		fmt.Fprintf(stdout, "  Read it yourself, then run: share-checkin verify -ledger %s -holder %d -code <code>\n", *ledgerPath, h.Index)
+	}
 	for _, h := range waiting {
 		for _, r := range replies {
 			p := h.Pending
 			if p == nil {
 				break // settled by an earlier reply
-			}
-			// A reply belongs to this check-in if it refers to the email
-			// that carried it. Only replies with no such headers at all fall
-			// back to the subject, and then only if they came after it.
-			if !r.Refers(p.SentMessageID) {
-				if r.InReplyTo != "" || r.References != "" || r.Date.Before(p.Issued) ||
-					!strings.Contains(r.Subject, fmt.Sprintf("#%d]", h.Index)) {
-					continue
-				}
 			}
 			id := r.MessageID
 			if id == "" {
@@ -304,8 +310,21 @@ func cmdEmailCheck(args []string, stdout, stderr io.Writer) error {
 			if l.ReplySeen(h.Index, id) {
 				continue
 			}
+			when := r.When().Local().Format("2006-01-02 15:04")
+			// A reply belongs to this check-in only if it refers to the
+			// email that carried it. The subject alone is easy to copy, so
+			// a message that only looks right is shown to the owner, never
+			// read for a code.
+			if !r.Refers(p.SentMessageID) {
+				if strings.EqualFold(r.From, h.Email) && !r.When().Before(p.Issued) && !r.FailsAuth() {
+					read++
+					l.MarkReplySeen(h.Index, id, "not a reply to the check-in email; left for the owner to read", now())
+					fmt.Fprintf(stdout, "%s sent an email (%s) that isn't a reply to the check-in email, so no code was read from it.\n", h.Label, when)
+					verifyHint(h)
+				}
+				continue
+			}
 			read++
-			when := r.Date.Local().Format("2006-01-02 15:04")
 			switch {
 			case !strings.EqualFold(r.From, h.Email):
 				l.MarkReplySeen(h.Index, id, "ignored: sent from "+r.From, now())
@@ -315,12 +334,19 @@ func cmdEmailCheck(args []string, stdout, stderr io.Writer) error {
 				l.MarkReplySeen(h.Index, id, "ignored: failed the sender check (DMARC)", now())
 				fmt.Fprintf(stdout, "Ignored a reply claiming to be from %s (%s): the mail server says the sender is probably forged.\n", h.Label, when)
 				continue
+			case r.TooLarge:
+				l.MarkReplySeen(h.Index, id, "too large to read; left for the owner to read", now())
+				fmt.Fprintf(stdout, "%s's reply (%s) is too large to read here. No attempt was used.\n", h.Label, when)
+				verifyHint(h)
+				continue
 			}
-			code, ok := mailer.ExtractCode(r.Text)
+			// Numbers from our own email (quoted back in the reply) are
+			// never taken as the holder's code.
+			code, ok := mailer.ExtractCode(r.Text, mailer.Candidates(emailBody(l, h, p.Challenge))...)
 			if !ok {
 				l.MarkReplySeen(h.Index, id, "no single code found; left for the owner to read", now())
 				fmt.Fprintf(stdout, "Couldn't read exactly one code in %s's reply (%s). No attempt was used.\n", h.Label, when)
-				fmt.Fprintf(stdout, "  Read it yourself, then run: share-checkin verify -ledger %s -holder %d -code <code>\n", *ledgerPath, h.Index)
+				verifyHint(h)
 				continue
 			}
 			l.MarkReplySeen(h.Index, id, "code read", now())

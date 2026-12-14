@@ -136,13 +136,18 @@ func TestPlainLedgerStillLoads(t *testing.T) {
 	l, _, _ := fixture(t)
 	path := filepath.Join(t.TempDir(), "ledger.json")
 	l.Save(path)
-	k := NewKey()
-	got, err := LoadWithKey(path, &k) // a key is harmless for a plain ledger
+	got, err := Load(path) // no key: an old plain ledger still opens
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Encrypted() {
 		t.Error("a plain ledger was reported as encrypted")
+	}
+	// With a key, a plain file is suspicious: it may have replaced the real,
+	// encrypted ledger.
+	k := NewKey()
+	if _, err := LoadWithKey(path, &k); !errors.Is(err, ErrPlainWithKey) {
+		t.Errorf("plain ledger loaded with a key: error = %v, want ErrPlainWithKey", err)
 	}
 }
 

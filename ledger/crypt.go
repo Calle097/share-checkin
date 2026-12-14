@@ -50,6 +50,12 @@ var (
 	ErrDamaged = errors.New("ledger: the ledger is damaged or has been changed")
 	// ErrBadKeyFile is returned for key files that fail to parse.
 	ErrBadKeyFile = errors.New("ledger: not a valid ledger key file")
+	// ErrPlainWithKey is returned when a key is given but the ledger file is
+	// not encrypted: it may have been replaced. A genuine plain ledger from
+	// an earlier version loads without a key and can be converted with
+	// encrypt-ledger.
+	ErrPlainWithKey = errors.New("ledger: a key was given but this ledger is not encrypted; it may have been replaced. " +
+		"If it is an old unencrypted ledger of yours, run encrypt-ledger on it (without a key)")
 )
 
 // Key is a ledger key: 256 random bits that encrypt the ledger. It can't

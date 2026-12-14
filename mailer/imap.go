@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/mail"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -22,9 +23,11 @@ type Reply struct {
 	InReplyTo   string
 	References  string
 	Subject     string
-	Date        time.Time
-	AuthResults string // the receiving server's Authentication-Results header
-	Text        string // the plain-text body, decoded
+	Date        time.Time // the Date header, which the sender chooses
+	Received    time.Time // when the mail server received it (INTERNALDATE); zero if unknown
+	AuthResults string    // the receiving server's Authentication-Results header
+	Text        string    // the plain-text body, decoded
+	TooLarge    bool      // the message was too large to read: only its header was read, so Text is empty
 }
 
 // FailsAuth reports whether the receiving server found the sender's domain
@@ -33,14 +36,28 @@ func (r Reply) FailsAuth() bool {
 	return strings.Contains(strings.ToLower(r.AuthResults), "dmarc=fail")
 }
 
+// When is when the message arrived: the server's receive time if known,
+// else its Date header.
+func (r Reply) When() time.Time {
+	if !r.Received.IsZero() {
+		return r.Received
+	}
+	return r.Date
+}
+
 // Refers reports whether the reply refers to the message with this ID.
 func (r Reply) Refers(messageID string) bool {
 	return messageID != "" && (strings.Contains(r.InReplyTo, messageID) || strings.Contains(r.References, messageID))
 }
 
+// maxLiteral is the largest message read; larger ones are skipped. Tests
+// lower it.
+var maxLiteral = 25 << 20
+
 const (
-	maxLiteral = 25 << 20 // the largest message read
-	maxFetch   = 200      // the most messages fetched in one run
+	maxLine     = 1 << 20 // the longest response line accepted
+	maxLiterals = 64      // the most literals accepted in one response
+	maxFetch    = 200     // the most messages fetched in one run
 )
 
 // FetchReplies signs in over IMAP, opens the inbox read-only (EXAMINE, so
@@ -90,17 +107,62 @@ func FetchReplies(s Settings, password string, since time.Time, subjectTag strin
 			if len(r.literals) == 0 || !strings.Contains(r.line, "FETCH") {
 				continue
 			}
-			reply, err := parseReply(r.literals[0])
-			if err != nil {
-				continue // not a readable message; skip it
+			var reply Reply
+			if r.literals[0] == nil { // over the size limit: read only its header
+				reply = c.headerOnly(uid)
+			} else if reply, err = parseReply(r.literals[0]); err != nil {
+				break // not a readable message; skip it
 			}
 			reply.UID = uid
+			reply.Received = c.internalDate(uid)
 			replies = append(replies, reply)
 			break
 		}
 	}
 	c.command("LOGOUT") // best effort
 	return replies, nil
+}
+
+// headerOnly reads just the header of a message too large to read whole,
+// so the caller can still tell whom it is from and what it answers. If even
+// that fails, only the UID is set.
+func (c *imapConn) headerOnly(uid uint32) Reply {
+	reply := Reply{UID: uid, TooLarge: true}
+	res, err := c.command(fmt.Sprintf("UID FETCH %d (BODY.PEEK[HEADER])", uid))
+	if err != nil {
+		return reply
+	}
+	for _, r := range res {
+		if len(r.literals) == 0 || r.literals[0] == nil || !strings.Contains(r.line, "FETCH") {
+			continue
+		}
+		if h, err := parseReply(r.literals[0]); err == nil {
+			h.UID, h.TooLarge, h.Text = uid, true, ""
+			return h
+		}
+	}
+	return reply
+}
+
+var internalDateRE = regexp.MustCompile(`INTERNALDATE "([^"]+)"`)
+
+// internalDate asks the server when it received a message. Unlike the Date
+// header, the sender doesn't choose it. It returns the zero time if the
+// server doesn't say.
+func (c *imapConn) internalDate(uid uint32) time.Time {
+	res, err := c.command(fmt.Sprintf("UID FETCH %d (INTERNALDATE)", uid))
+	if err != nil {
+		return time.Time{}
+	}
+	for _, r := range res {
+		if m := internalDateRE.FindStringSubmatch(r.line); m != nil {
+			// RFC 3501 date-time: "14-Dec-2026 09:00:00 +0000", day maybe space-padded.
+			if t, err := time.Parse("_2-Jan-2006 15:04:05 -0700", strings.TrimSpace(m[1])); err == nil {
+				return t
+			}
+		}
+	}
+	return time.Time{}
 }
 
 type imapConn struct {
@@ -162,29 +224,60 @@ func (c *imapConn) command(cmd string) ([]imapResponse, error) {
 }
 
 // readResponse reads one response line, with any literals ({n} followed by
-// n bytes) embedded in it.
+// n bytes) embedded in it. A literal over the size limit is read and
+// discarded, and appears as nil, so one huge message can't stop the rest
+// from being read. Lines and the number of literals are capped too.
 func (c *imapConn) readResponse() (string, [][]byte, error) {
 	var sb strings.Builder
 	var lits [][]byte
 	for {
-		line, err := c.r.ReadString('\n')
+		line, err := c.readLine()
 		if err != nil {
-			return "", nil, fmt.Errorf("mailer: reading from the IMAP server: %w", err)
+			return "", nil, err
 		}
-		line = strings.TrimRight(line, "\r\n")
+		if sb.Len()+len(line) > maxLine {
+			return "", nil, errors.New("mailer: IMAP response too long")
+		}
 		sb.WriteString(line)
 		n, ok := literalSize(line)
 		if !ok {
 			return sb.String(), lits, nil
 		}
+		if len(lits) >= maxLiterals {
+			return "", nil, errors.New("mailer: IMAP response has too many parts")
+		}
 		if n > maxLiteral {
-			return "", nil, errors.New("mailer: message too large")
+			if _, err := io.CopyN(io.Discard, c.r, int64(n)); err != nil {
+				return "", nil, fmt.Errorf("mailer: reading from the IMAP server: %w", err)
+			}
+			lits = append(lits, nil)
+			continue
 		}
 		buf := make([]byte, n)
 		if _, err := io.ReadFull(c.r, buf); err != nil {
 			return "", nil, fmt.Errorf("mailer: reading from the IMAP server: %w", err)
 		}
 		lits = append(lits, buf)
+	}
+}
+
+// readLine reads one line (without its line ending), refusing lines longer
+// than maxLine.
+func (c *imapConn) readLine() (string, error) {
+	var b []byte
+	for {
+		chunk, err := c.r.ReadSlice('\n')
+		b = append(b, chunk...)
+		if len(b) > maxLine {
+			return "", errors.New("mailer: IMAP response line too long")
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("mailer: reading from the IMAP server: %w", err)
+		}
+		return strings.TrimRight(string(b), "\r\n"), nil
 	}
 }
 

@@ -341,6 +341,7 @@ func TestReshare(t *testing.T) {
 	data, _ := os.ReadFile(kitA)
 	os.WriteFile(oldCopy, data, 0o600)
 	os.WriteFile(extra, data, 0o600)
+	bData, _ := os.ReadFile(kitB)
 	os.Remove(kitB) // a recorded kit that has gone missing
 
 	newDir := filepath.Join(base, "epoch2")
@@ -348,11 +349,15 @@ func TestReshare(t *testing.T) {
 		"-remove", "2", "-add", "Holder D", "-reason", "lost USB stick", "-kit", extra,
 		shareFile(dir, 1), shareFile(dir, 3))
 	for _, want := range []string{"from epoch 1 to epoch 2", "Any 2 of 3", "share-1  Holder A",
-		"share-2  Holder C", "share-3  Holder D", "re-wrapped for the new shares: 2", "NOT re-wrapped (not found): " + kitB} {
+		"share-2  Holder C", "share-3  Holder D", "re-wrapped for the new shares: 2", "NOT re-wrapped: " + kitB + " (not found)"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("reshare output lacks %q:\n%s", want, out)
 		}
 	}
+	if matches, _ := filepath.Glob(filepath.Join(base, "*.pre-reshare-*")); len(matches) > 0 {
+		t.Errorf("pre-reshare copies left behind: %v", matches)
+	}
+	os.WriteFile(kitB, bData, 0o600) // it turns up again, still on epoch 1
 
 	unlockWith := func(kitPath string, shares ...string) error {
 		args := append([]string{"unlock", "-kit", kitPath, "-out", filepath.Join(t.TempDir(), "out")}, shares...)
@@ -398,16 +403,33 @@ func TestReshare(t *testing.T) {
 	}
 
 	status := mustCLI(t, "status", "-ledger", ledgerPath)
-	for _, want := range []string{"epoch 2", "Holder D", "Reshared 1 time(s)", "lost USB stick", "still on epoch 1", kitC} {
+	for _, want := range []string{"epoch 2", "Holder D", "Reshared 1 time(s)", "lost USB stick",
+		kitB + "  still on version 1", kitA + "  current", extra + "  current", kitC} {
 		if !strings.Contains(status, want) {
 			t.Errorf("status lacks %q:\n%s", want, status)
 		}
+	}
+	if strings.Contains(status, "1, 2, 3, 1") {
+		t.Errorf("status lists holders twice for a kit with two copies:\n%s", status)
 	}
 
 	// Old shares can't reshare again.
 	if _, _, code := cli(t, "reshare", "-ledger", ledgerPath, "-out", filepath.Join(base, "x"),
 		shareFile(dir, 1), shareFile(dir, 3)); code == 0 {
 		t.Error("a reshare with old shares succeeded")
+	}
+
+	// A second reshare re-wraps the original and its copy again: the copy
+	// named with -kit got its own record and didn't take over the original's.
+	dir3 := filepath.Join(base, "epoch3")
+	out = mustCLI(t, "reshare", "-ledger", ledgerPath, "-out", dir3, shareFile(newDir, 1), shareFile(newDir, 3))
+	if !strings.Contains(out, "re-wrapped for the new shares: 3") {
+		t.Errorf("second reshare:\n%s", out)
+	}
+	for _, k := range []string{kitA, extra, kitC} {
+		if err := unlockWith(k, shareFile(dir3, 1), shareFile(dir3, 2)); err != nil {
+			t.Errorf("%s after the second reshare: %v", filepath.Base(k), err)
+		}
 	}
 }
 
@@ -620,8 +642,12 @@ func TestHandover(t *testing.T) {
 
 	// A kit that has gone missing is reported, not silently dropped.
 	os.Remove(kitB)
-	if out := mustCLI(t, "handover", "-ledger", ledgerPath, "-shares", sharesDir, "-out", filepath.Join(base, "b3")); !strings.Contains(out, "NOT included (not found): "+kitB) {
+	if out := mustCLI(t, "handover", "-ledger", ledgerPath, "-shares", sharesDir, "-out", filepath.Join(base, "b3")); !strings.Contains(out, "NOT included: "+kitB+" (not found)") {
 		t.Errorf("missing kit not reported:\n%s", out)
+	}
+	// A holder named twice gets one bundle.
+	if out := mustCLI(t, "handover", "-ledger", ledgerPath, "-shares", sharesDir, "-out", filepath.Join(base, "b5"), "-holders", "2,2"); !strings.Contains(out, "Prepared 1 handover bundle(s)") {
+		t.Errorf("-holders 2,2:\n%s", out)
 	}
 
 	// Failures: existing folder, unknown holder, another set's shares, and
@@ -648,6 +674,23 @@ func TestHandover(t *testing.T) {
 	for _, x := range []string{"x1", "x2", "x3", "x4"} {
 		if _, err := os.Stat(filepath.Join(base, x)); err == nil {
 			t.Errorf("a failed handover left %s behind", x)
+		}
+	}
+	// A current share-1.txt next to an old share-1.html from before the
+	// reshare: the old page must not end up in a bundle.
+	if pagesBuilt == nil {
+		mixed := filepath.Join(base, "mixed")
+		os.MkdirAll(mixed, 0o700)
+		for i := 1; i <= 3; i++ {
+			n := strconv.Itoa(i)
+			txt, _ := os.ReadFile(filepath.Join(newDir, "shares", "share-"+n+".txt"))
+			os.WriteFile(filepath.Join(mixed, "share-"+n+".txt"), txt, 0o600)
+		}
+		oldPage, _ := os.ReadFile(filepath.Join(sharesDir, "share-1.html"))
+		os.WriteFile(filepath.Join(mixed, "share-1.html"), oldPage, 0o600)
+		if _, errOut, code := cli(t, "handover", "-ledger", ledgerPath, "-shares", mixed, "-out", filepath.Join(base, "x5")); code == 0 ||
+			!strings.Contains(errOut, "share-1.html is not holder 1's current share") {
+			t.Errorf("an old page next to a current share was accepted: %s", errOut)
 		}
 	}
 	// The new version's shares work.

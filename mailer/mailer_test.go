@@ -1,6 +1,7 @@
 package mailer
 
 import (
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -32,7 +33,7 @@ func TestSendWithSTARTTLS(t *testing.T) {
 		t.Fatalf("%d messages received", len(got))
 	}
 	m := string(got[0])
-	for _, want := range []string{"From: Owner <owner@example.com>", "To: Holder <holder@example.org>",
+	for _, want := range []string{`From: "Owner" <owner@example.com>`, `To: "Holder" <holder@example.org>`,
 		"Subject: Share check-in [AB12-CD34 v1 #2]", "Message-ID: " + id, "Content-Type: text/plain; charset=utf-8",
 		"\r\nType in this number: 123-456-7897\r\n", "\r\n.a line starting with a dot\r\n"} {
 		if !strings.Contains(m, want) {
@@ -44,6 +45,71 @@ func TestSendWithSTARTTLS(t *testing.T) {
 	}
 	if !strings.HasSuffix(id, "@example.com>") {
 		t.Errorf("Message-ID %s is not in the sender's domain", id)
+	}
+}
+
+// A server that accepts the message but hangs up instead of answering QUIT
+// still counts as a successful send: the message was delivered.
+func TestSendSucceedsWhenQuitFails(t *testing.T) {
+	tl := mailtest.NewTLS(t)
+	srv := mailtest.StartSMTP(t, tl, user, pass, mailtest.StartTLS)
+	srv.SetDropOnQuit(true)
+	s := settings(tl, srv.Addr, "127.0.0.1:1")
+	if err := Send(s, pass, Message{To: "h@example.org", Subject: "x", Body: "y", MessageID: "<a@b>"}); err != nil {
+		t.Fatalf("Send = %v, want success (the message was accepted)", err)
+	}
+	if len(srv.Messages()) != 1 {
+		t.Fatal("message not received")
+	}
+}
+
+// A server that accepts the connection and then says nothing must not make
+// Send hang.
+func TestSendTimesOut(t *testing.T) {
+	old := timeout
+	timeout = 300 * time.Millisecond
+	t.Cleanup(func() { timeout = old })
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close() // hold the connection open, silently
+		}
+	}()
+	tl := mailtest.NewTLS(t)
+	start := time.Now()
+	err = Send(settings(tl, l.Addr().String(), "127.0.0.1:1"), pass, Message{To: "h@example.org", Subject: "x", Body: "y", MessageID: "<a@b>"})
+	if err == nil {
+		t.Fatal("Send succeeded against a silent server")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("Send took %v; it should give up after its deadline", d)
+	}
+}
+
+// Nothing in the From or To setting can add a header line.
+func TestAddressesCantInjectHeaders(t *testing.T) {
+	tl := mailtest.NewTLS(t)
+	srv := mailtest.StartSMTP(t, tl, user, pass, mailtest.StartTLS)
+	s := settings(tl, srv.Addr, "127.0.0.1:1")
+	s.From = "owner@example.com (x\r\nBcc: evil@example.net)"
+	s.Username = user
+	if err := Send(s, pass, Message{To: "Åsa <h@example.org>", Subject: "x", Body: "y", MessageID: "<a@b>"}); err != nil {
+		t.Fatal(err)
+	}
+	m := string(srv.Messages()[0])
+	if strings.Contains(m, "Bcc:") {
+		t.Errorf("a header was injected:\n%s", m)
+	}
+	if !strings.Contains(m, "To: =?utf-8?") {
+		t.Errorf("the non-ASCII name was not encoded:\n%s", m)
 	}
 }
 
@@ -155,6 +221,11 @@ func TestFetchReplies(t *testing.T) {
 	if !replies[1].Refers("<sent1.share-checkin@example.com>") {
 		t.Error("References header not used")
 	}
+	// The fake server says it received the first reply at its Date; the
+	// server's time is what When reports.
+	if !r.Received.Equal(r.Date) || !r.When().Equal(r.Received) {
+		t.Errorf("receive time %v, Date %v, When %v", r.Received, r.Date, r.When())
+	}
 	codes := []string{"674623", "111222", "333444"}
 	for i, want := range codes {
 		if got, ok := ExtractCode(replies[i].Text); !ok || got != want {
@@ -166,6 +237,32 @@ func TestFetchReplies(t *testing.T) {
 	}
 	if _, err := FetchReplies(s, "wrong", time.Now(), "x"); err == nil {
 		t.Error("wrong password accepted")
+	}
+}
+
+// An oversized message is read only as far as its header; it doesn't stop
+// the others being read.
+func TestOversizedMessageIsSkipped(t *testing.T) {
+	old := maxLiteral
+	maxLiteral = 2000
+	t.Cleanup(func() { maxLiteral = old })
+	tl := mailtest.NewTLS(t)
+	srv := mailtest.StartIMAP(t, tl, user, pass)
+	srv.Add([]byte(replyPlain))
+	srv.Add([]byte("From: holder@example.org\r\nSubject: Re: Share check-in [AB12-CD34 v1 #2]\r\nIn-Reply-To: <big@example.com>\r\n\r\n" + strings.Repeat("x", 5000)))
+	srv.Add([]byte(replyBase64HTML))
+	replies, err := FetchReplies(settings(tl, "127.0.0.1:1", srv.Addr), pass, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), "[AB12-CD34 v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(replies) != 3 || replies[0].TooLarge || !replies[1].TooLarge || replies[2].TooLarge {
+		t.Fatalf("replies = %+v", replies)
+	}
+	if big := replies[1]; big.From != "holder@example.org" || !big.Refers("<big@example.com>") || big.Text != "" {
+		t.Errorf("the oversized message's header wasn't read: %+v", big)
+	}
+	if c, ok := ExtractCode(replies[2].Text); !ok || c != "333444" {
+		t.Errorf("the message after the oversized one: %q, %v", c, ok)
 	}
 }
 
@@ -194,11 +291,38 @@ func TestExtractCode(t *testing.T) {
 		"674 623 or maybe 111 222",   // two different codes
 		"674623, call me on 555 123", // a second six-digit number
 		"> 674623",                   // only in quoted text
+		// Numbers that only look like codes, in replies without one:
+		"Set AB12-3456, version 1",     // a set label
+		"See you 14.12.26 then",        // a short date
+		"Sent: 14 december 2026 12:00", // year and hour
+		"Ref #000000 and 12/3456",      // a reference or colour, a fraction
+		"Code: 674.623",                // dots are for dates, not codes
+		"Can't find it today.\n\n-----Ursprungligt meddelande-----\nFrån: Owner\nSkickat: den 14 december 2026 12:00\nType in this number: 999-736-1416",
+		"Heute nicht.\n\nAm 14.12.26 um 12:00 schrieb Owner <owner@example.com>:\n> 123 456",
 	}
 	for _, text := range bad {
 		if got, found := ExtractCode(text); found {
 			t.Errorf("ExtractCode(%q) = %q; want no code", text, got)
 		}
+	}
+	// A number that also appears in the email that was sent never counts.
+	if got, found := ExtractCode("123 456", "123456"); found {
+		t.Errorf("an excluded number was taken as the code: %q", got)
+	}
+	if got, found := ExtractCode("674 623 (not 123 456)", "123456"); !found || got != "674623" {
+		t.Errorf("with one number excluded: %q, %v", got, found)
+	}
+}
+
+func TestStripTagsDropsStylesAndScripts(t *testing.T) {
+	html := `<html><head><style>p{color:#000000}</style><title>123456</title></head>` +
+		`<body><script>var x = "222333";</script><div>Thanks!</div></body></html>`
+	text := stripTags(html)
+	if strings.Contains(text, "000000") || strings.Contains(text, "222333") || strings.Contains(text, "123456") {
+		t.Errorf("hidden content kept: %q", text)
+	}
+	if !strings.Contains(text, "Thanks!") {
+		t.Errorf("visible text lost: %q", text)
 	}
 }
 

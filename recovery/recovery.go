@@ -74,8 +74,13 @@ func OpenKit(kitData io.Reader, secret []byte, s share.Share) ([]byte, error) {
 		return nil, err
 	}
 	if s.SetID != locked.Header.SetID {
-		return nil, fmt.Errorf("%w: the shares are for set %s, the kit for set %s",
-			ErrWrongSet, s.SetLabel(), share.SetLabel(locked.Header.SetID))
+		shareLabel, kitLabel := s.SetLabel(), share.SetLabel(locked.Header.SetID)
+		if shareLabel == kitLabel {
+			// The short labels are only 4 bytes of the 16-byte set ID.
+			return nil, fmt.Errorf("%w: the shares and the kit are for two different sets that happen to share the label %s",
+				ErrWrongSet, shareLabel)
+		}
+		return nil, fmt.Errorf("%w: the shares are for set %s, the kit for set %s", ErrWrongSet, shareLabel, kitLabel)
 	}
 	if s.Epoch != locked.Header.Epoch {
 		return nil, fmt.Errorf("%w: the shares are version %d, the kit is version %d; after a reshare, use the newest shares",

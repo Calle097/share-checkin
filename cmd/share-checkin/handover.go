@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -48,25 +47,19 @@ func cmdHandover(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := checkNotStale(l); err != nil {
+		return err
+	}
 
 	holders := l.Holders
 	if *only != "" {
-		holders = nil
-		for part := range strings.SplitSeq(*only, ",") {
-			n, err := strconv.Atoi(strings.TrimSpace(part))
-			if err != nil {
-				return fmt.Errorf("-holders: %q is not a holder number", part)
-			}
-			h, err := l.Holder(n)
-			if err != nil {
-				return err
-			}
-			holders = append(holders, h)
+		if holders, err = holderList(l, *only); err != nil {
+			return err
 		}
 	}
 
-	// Each holder's current share: it must match the ledger's check key, so
-	// an old page from before a reshare can't end up in a bundle.
+	// Each holder's current share. Every file copied into a bundle must
+	// hold it, so an old page from before a reshare can't end up there.
 	type bundle struct {
 		holder *ledger.Holder
 		share  share.Share
@@ -76,16 +69,14 @@ func cmdHandover(args []string, stdout, stderr io.Writer) error {
 	var bundles []*bundle
 	pagesMissing := false
 	for _, h := range holders {
-		b, err := currentShare(*sharesDir, l, h)
+		b, txt, html, err := holderFiles(*sharesDir, h)
 		if err != nil {
 			return err
 		}
-		txt, err := os.ReadFile(filepath.Join(*sharesDir, fmt.Sprintf("share-%d.txt", h.Index)))
-		if err != nil {
+		if txt == nil {
 			txt = []byte(share.FormatFile(b))
 		}
-		html, err := os.ReadFile(filepath.Join(*sharesDir, fmt.Sprintf("share-%d.html", h.Index)))
-		if err != nil {
+		if html == nil {
 			html, err = page.Generate(b)
 			if errors.Is(err, page.ErrAssetsMissing) {
 				html, pagesMissing = nil, true
@@ -96,27 +87,45 @@ func cmdHandover(args []string, stdout, stderr io.Writer) error {
 		bundles = append(bundles, &bundle{holder: h, share: b, text: txt, html: html})
 	}
 
-	// The current kits, as found on disk now.
+	// The current kits, as found on disk now. A file that is there but
+	// can't be read stops the handover: a bundle shouldn't silently lack it.
 	type kitCopy struct {
 		rec  ledger.KitRecord
 		name string
 		size int64
 	}
 	var kits []kitCopy
-	var notFound []string
+	type absent struct{ id, what string }
+	var absents []absent
 	used := map[string]bool{}
+	bundled := map[string]bool{} // kit IDs: copies of one kit go in once
 	for _, rec := range l.CurrentKits() {
+		if bundled[rec.ID] {
+			continue
+		}
 		h, id, err := kit.Inspect(rec.Path)
-		if err != nil || id != rec.ID || h.Epoch != l.Epoch {
-			notFound = append(notFound, rec.Path)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			absents = append(absents, absent{rec.ID, rec.Path + " (not found)"})
+			continue
+		case err != nil:
+			return err
+		case id != rec.ID || h.Epoch != l.Epoch:
+			absents = append(absents, absent{rec.ID, rec.Path + " (the file there is a different kit now)"})
 			continue
 		}
 		info, err := os.Stat(rec.Path)
 		if err != nil {
-			notFound = append(notFound, rec.Path)
-			continue
+			return err
 		}
+		bundled[rec.ID] = true
 		kits = append(kits, kitCopy{rec: rec, name: uniqueName(filepath.Base(rec.Path), used), size: info.Size()})
+	}
+	var notFound []string // only kits of which no copy was found
+	for _, a := range absents {
+		if !bundled[a.id] {
+			notFound = append(notFound, a.what)
+		}
 	}
 
 	// Write every bundle, or nothing.
@@ -179,7 +188,7 @@ func cmdHandover(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stdout, "  Note: this build has no check-in engine, so some bundles have no page (run \"go generate ./page\").")
 	}
 	for _, p := range notFound {
-		fmt.Fprintf(stdout, "  NOT included (not found): %s\n", p)
+		fmt.Fprintf(stdout, "  NOT included: %s\n", p)
 	}
 	fmt.Fprintf(stdout, `
 Next steps:
@@ -192,30 +201,46 @@ Next steps:
 	return nil
 }
 
-// currentShare reads holder h's share from dir (the text file, or else the
-// page) and checks that it is the holder's current share.
-func currentShare(dir string, l *ledger.Ledger, h *ledger.Holder) (share.Share, error) {
-	var s share.Share
-	var err error
+// holderFiles reads holder h's share files from dir: share-N.txt and
+// share-N.html. Each one there must hold the holder's current share; the
+// bytes returned are exactly the bytes checked. A file that isn't there
+// comes back nil, and at least one must be.
+func holderFiles(dir string, h *ledger.Holder) (s share.Share, txt, html []byte, err error) {
+	want, err := hex.DecodeString(h.CheckKey)
+	if err != nil {
+		return s, nil, nil, err
+	}
+	found := false
 	for _, ext := range []string{".txt", ".html"} {
 		p := filepath.Join(dir, fmt.Sprintf("share-%d%s", h.Index, ext))
-		if _, statErr := os.Stat(p); statErr != nil {
+		data, err := os.ReadFile(p)
+		if errors.Is(err, os.ErrNotExist) {
 			continue
+		} else if err != nil {
+			return s, nil, nil, err
 		}
-		if s, err = readShare(p); err != nil {
-			return s, err
-		}
-		k, err := checkin.DeriveKey(s)
+		got, err := share.ParseFile(string(data))
 		if err != nil {
-			return s, err
+			return s, nil, nil, fmt.Errorf("%s: %w", p, err)
 		}
-		want, _ := hex.DecodeString(h.CheckKey)
+		k, err := checkin.DeriveKey(got)
+		if err != nil {
+			return s, nil, nil, err
+		}
 		if subtle.ConstantTimeCompare(k[:], want) != 1 {
-			return s, fmt.Errorf("%s is not holder %d's current share (an older version, or another set?)", p, h.Index)
+			return s, nil, nil, fmt.Errorf("%s is not holder %d's current share (an older version, or another set?)", p, h.Index)
 		}
-		return s, nil
+		if ext == ".txt" {
+			txt = data
+		} else {
+			html = data
+		}
+		s, found = got, true
 	}
-	return s, fmt.Errorf("no share-%d.txt or share-%d.html for holder %d in %s", h.Index, h.Index, h.Index, dir)
+	if !found {
+		return s, nil, nil, fmt.Errorf("no share-%d.txt or share-%d.html for holder %d in %s", h.Index, h.Index, h.Index, dir)
+	}
+	return s, txt, html, nil
 }
 
 // bundleFolder names a holder's folder: "holder-2", plus the label when it

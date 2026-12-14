@@ -1,9 +1,9 @@
 // Package ledger is the owner's record of a split: one check key per holder,
 // open challenges, and when each holder last passed a check-in.
 //
-// The ledger holds no shares and can't rebuild the secret. If it is stolen,
-// the thief learns who the holders are and could fake passing check-ins, so
-// it should still be kept private. (Encrypting it is future work.)
+// The ledger holds no shares and can't rebuild the secret, but it is private:
+// with it, someone could fake passing check-ins and sign kits. It is stored
+// encrypted with a separate key file (see crypt.go).
 package ledger
 
 import (
@@ -14,7 +14,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"time"
 
 	"share-checkin/checkin"
@@ -154,10 +156,16 @@ func (l *Ledger) CurrentKits() []KitRecord {
 }
 
 // MissingFromBundles lists, for each current kit, the holders whose latest
-// handover bundle doesn't include it.
+// handover bundle doesn't include it. Copies of a kit at several paths share
+// its ID, and count once.
 func (l *Ledger) MissingFromBundles() map[string][]int {
 	missing := map[string][]int{}
+	done := map[string]bool{}
 	for _, k := range l.CurrentKits() {
+		if done[k.ID] {
+			continue
+		}
+		done[k.ID] = true
 		for _, h := range l.Holders {
 			if !slices.Contains(h.BundledKits, k.ID) {
 				missing[k.ID] = append(missing[k.ID], h.Index)
@@ -282,23 +290,34 @@ func (l *Ledger) Labels() []string {
 	return labels
 }
 
-// RecordKit remembers a kit locked for this set. Recording the same kit
-// again updates its path and epoch.
+// RecordKit remembers a kit file locked for this set. Records are kept per
+// path: a copy of a kit (same ID, another path) gets its own record, and a
+// new kit written to a path already recorded replaces that record.
 func (l *Ledger) RecordKit(id, path string, epoch uint32, now time.Time) {
 	for i := range l.Kits {
-		if l.Kits[i].ID == id {
-			l.Kits[i].Path, l.Kits[i].Epoch = path, epoch
+		if samePath(l.Kits[i].Path, path) {
+			l.Kits[i] = KitRecord{ID: id, Path: path, Epoch: epoch, Locked: now.UTC()}
 			return
 		}
 	}
 	l.Kits = append(l.Kits, KitRecord{ID: id, Path: path, Epoch: epoch, Locked: now.UTC()})
 }
 
+// samePath reports whether two paths name the same file, ignoring case on
+// systems whose file names usually ignore it.
+func samePath(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
 // Advance moves the ledger to the next epoch after a reshare: new holders
 // with new check keys, a new threshold, fingerprint and lock key. The
-// replaced epoch is kept in Retired, and the kits listed in rewrapped (by
-// ID) are marked as belonging to the new epoch. On error the ledger is
-// unchanged.
+// replaced epoch is kept in Retired, and the kit records whose paths are
+// listed in rewrapped are marked as belonging to the new epoch. On error the
+// ledger is unchanged.
 func (l *Ledger) Advance(threshold int, keys []checkin.Key, labels []string,
 	secretFingerprint, lockKey, signingSeed []byte, reason string, rewrapped []string, now time.Time) error {
 	id, err := l.setID()
@@ -321,13 +340,11 @@ func (l *Ledger) Advance(threshold int, keys []checkin.Key, labels []string,
 	next.EpochStarted = now.UTC()
 	next.Retired = append(append([]RetiredEpoch(nil), l.Retired...), retired)
 	next.Kits = append([]KitRecord(nil), l.Kits...)
-	moved := map[string]bool{}
-	for _, k := range rewrapped {
-		moved[k] = true
-	}
 	for i := range next.Kits {
-		if moved[next.Kits[i].ID] {
-			next.Kits[i].Epoch = next.Epoch
+		for _, p := range rewrapped {
+			if samePath(next.Kits[i].Path, p) {
+				next.Kits[i].Epoch = next.Epoch
+			}
 		}
 	}
 	// Mail settings carry over, and so do the addresses of holders who stay
@@ -393,22 +410,42 @@ var newChallenge = checkin.NewChallenge
 // A challenge is never reused for the same holder, and any earlier open
 // challenge for that holder stops working.
 func (l *Ledger) IssueChallenge(index int, now time.Time) (string, error) {
+	c, err := l.PrepareChallenge(index)
+	if err != nil {
+		return "", err
+	}
+	return c, l.OpenChallenge(index, c, now)
+}
+
+// PrepareChallenge picks a fresh challenge for a holder, never one used
+// before, without opening it: nothing in the ledger changes. Use it when the
+// challenge must be delivered (emailed) before it replaces any open one,
+// then call OpenChallenge.
+func (l *Ledger) PrepareChallenge(index int) (string, error) {
 	h, err := l.Holder(index)
 	if err != nil {
 		return "", err
 	}
-	used := make(map[string]bool, len(h.UsedChallenges))
-	for _, c := range h.UsedChallenges {
-		used[c] = true
-	}
-	var c string
 	for {
-		if c, err = newChallenge(); err != nil {
+		c, err := newChallenge()
+		if err != nil {
 			return "", err
 		}
-		if !used[c] {
-			break
+		if !slices.Contains(h.UsedChallenges, c) {
+			return c, nil
 		}
+	}
+}
+
+// OpenChallenge makes a prepared challenge the holder's open one, replacing
+// any earlier open challenge.
+func (l *Ledger) OpenChallenge(index int, c string, now time.Time) error {
+	h, err := l.Holder(index)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(h.UsedChallenges, c) {
+		return fmt.Errorf("ledger: challenge already used for holder %d", index)
 	}
 	if h.Pending != nil {
 		h.addEvent(now, "earlier challenge replaced before it was answered")
@@ -416,8 +453,12 @@ func (l *Ledger) IssueChallenge(index int, now time.Time) (string, error) {
 	h.Pending = &Pending{Challenge: c, Issued: now.UTC()}
 	h.UsedChallenges = append(h.UsedChallenges, c)
 	h.addEvent(now, "challenge issued")
-	return c, nil
+	return nil
 }
+
+// ErrMalformedCode is returned for a code that isn't six digits. It is
+// treated as a typo: no attempt is used.
+var ErrMalformedCode = errors.New("ledger: a check-in code has exactly 6 digits; no attempt was used")
 
 // Outcome is the result of checking a code.
 type Outcome int
@@ -454,6 +495,9 @@ func (l *Ledger) Verify(index int, code string, now time.Time) (Result, error) {
 		h.addEvent(now, "challenge expired unanswered")
 		return Result{}, ErrExpired
 	}
+	if !wellFormedCode(code) {
+		return Result{}, ErrMalformedCode
+	}
 	key, err := h.key()
 	if err != nil {
 		return Result{}, err
@@ -485,6 +529,22 @@ func (l *Ledger) Verify(index int, code string, now time.Time) (Result, error) {
 	return Result{Outcome: WrongCode, AttemptsLeft: MaxAttempts - h.Pending.Attempts}, nil
 }
 
+// wellFormedCode reports whether code is six digits, allowing spaces or
+// dashes between them, as checkin.Verify accepts.
+func wellFormedCode(code string) bool {
+	n := 0
+	for _, r := range strings.TrimSpace(code) {
+		switch {
+		case r >= '0' && r <= '9':
+			n++
+		case r == ' ' || r == '-':
+		default:
+			return false
+		}
+	}
+	return n == checkin.ResponseDigits
+}
+
 // State is a holder's check-in state.
 type State string
 
@@ -504,8 +564,9 @@ type HolderStatus struct {
 	State        State
 	LastVerified *time.Time
 	NextDue      time.Time
-	Pending      bool
+	Pending      bool // a challenge is open (and not expired)
 	Emailed      bool // the open challenge went out by email
+	Expired      bool // a challenge was issued but expired unanswered
 }
 
 // Report is the status of a whole split.
@@ -525,8 +586,14 @@ func (l *Ledger) Status(now time.Time) Report {
 	interval := time.Duration(l.IntervalDays) * 24 * time.Hour
 	r := Report{Threshold: l.Threshold, Total: l.Total}
 	for _, h := range l.Holders {
-		st := HolderStatus{Index: h.Index, Label: h.Label, LastVerified: h.LastVerified, Pending: h.Pending != nil,
-			Emailed: h.Pending != nil && h.Pending.SentMessageID != ""}
+		st := HolderStatus{Index: h.Index, Label: h.Label, LastVerified: h.LastVerified}
+		if p := h.Pending; p != nil {
+			if now.Sub(p.Issued) > ChallengeLifetime {
+				st.Expired = true
+			} else {
+				st.Pending, st.Emailed = true, p.SentMessageID != ""
+			}
+		}
 		switch {
 		case h.LastFailed != nil && (h.LastVerified == nil || h.LastFailed.After(*h.LastVerified)):
 			st.State, st.NextDue = StateFailed, *h.LastFailed
@@ -595,7 +662,12 @@ func Load(path string) (*Ledger, error) {
 
 // LoadWithKey reads and validates a ledger file, decrypting it with key if
 // it is encrypted. A loaded encrypted ledger keeps its key, so Save writes
-// it encrypted again. A plain ledger loads without a key.
+// it encrypted again.
+//
+// A plain (unencrypted) ledger loads only when no key is given. If a key is
+// given and the file is plain, ErrPlainWithKey is returned: the owner
+// expects an encrypted ledger, so a plain one may have been put in its
+// place by someone who can write the file but doesn't have the key.
 func LoadWithKey(path string, key *Key) (*Ledger, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -613,6 +685,8 @@ func LoadWithKey(path string, key *Key) (*Ledger, error) {
 			return nil, err
 		}
 		defer clear(data)
+	} else if key != nil {
+		return nil, ErrPlainWithKey
 	}
 	var l Ledger
 	if err := json.Unmarshal(data, &l); err != nil {

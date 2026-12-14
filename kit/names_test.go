@@ -17,6 +17,7 @@ func TestPortableName(t *testing.T) {
 		`a\b`, "C:x", "c:/x", "x:stream", "a<b", "a>b", `a"b`, "a|b", "a?b", "a*b",
 		"NUL", "nul.txt", "folder/CON", "con.d/x", "COM1", "lpt9.log", "AUX ", "aux.tar.gz",
 		"ends.", "ends ", "folder./x", "tab\there", "nl\nhere",
+		"CONIN$", "conout$.txt", "COM¹", "lpt³.log", "COM0",
 	}
 	for _, n := range good {
 		if !PortableName(n) {

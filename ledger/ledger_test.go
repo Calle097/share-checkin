@@ -323,11 +323,65 @@ func TestNewRejectsBadInput(t *testing.T) {
 
 func TestRecordKit(t *testing.T) {
 	l, _, _ := fixture(t)
-	l.RecordKit("aa", `C:\kits\a.sckit`, 1, t0)
-	l.RecordKit("bb", `C:\kits\b.sckit`, 1, t0)
-	l.RecordKit("aa", `D:\moved\a.sckit`, 1, t0.Add(day))
-	if len(l.Kits) != 2 || l.Kits[0].Path != `D:\moved\a.sckit` || !l.Kits[0].Locked.Equal(t0) {
-		t.Fatalf("kits = %+v", l.Kits)
+	dir := t.TempDir()
+	a, b, copyOfA := filepath.Join(dir, "a.sckit"), filepath.Join(dir, "b.sckit"), filepath.Join(dir, "backup", "a.sckit")
+	l.RecordKit("aa", a, 1, t0)
+	l.RecordKit("bb", b, 1, t0)
+	// A copy of kit a (same ID) at another path gets its own record; the
+	// original's record stays.
+	l.RecordKit("aa", copyOfA, 1, t0)
+	if len(l.Kits) != 3 || l.Kits[0].Path != a || l.Kits[2].Path != copyOfA {
+		t.Fatalf("after recording a copy: %+v", l.Kits)
+	}
+	// A new kit locked to a path already recorded replaces that record.
+	l.RecordKit("cc", b, 1, t0.Add(day))
+	if len(l.Kits) != 3 || l.Kits[1].ID != "cc" || !l.Kits[1].Locked.Equal(t0.Add(day)) {
+		t.Fatalf("after re-locking to the same path: %+v", l.Kits)
+	}
+}
+
+// A typo in a code (not six digits) uses no attempt.
+func TestMalformedCodeUsesNoAttempt(t *testing.T) {
+	l, _, _ := fixture(t)
+	l.IssueChallenge(1, t0)
+	for _, typo := range []string{"", "12345", "1234567", "12a456", "123 45"} {
+		if _, err := l.Verify(1, typo, t0); !errors.Is(err, ErrMalformedCode) {
+			t.Errorf("Verify(%q) error = %v, want ErrMalformedCode", typo, err)
+		}
+	}
+	if h, _ := l.Holder(1); h.Pending == nil || h.Pending.Attempts != 0 {
+		t.Fatal("a malformed code used up an attempt")
+	}
+}
+
+// Preparing a challenge changes nothing until it is opened.
+func TestPrepareAndOpenChallenge(t *testing.T) {
+	l, shares, _ := fixture(t)
+	first, _ := l.IssueChallenge(1, t0)
+	c, err := l.PrepareChallenge(1)
+	if err != nil || c == first {
+		t.Fatalf("PrepareChallenge = %q, %v", c, err)
+	}
+	if h, _ := l.Holder(1); h.Pending.Challenge != first {
+		t.Fatal("preparing a challenge replaced the open one")
+	}
+	if err := l.OpenChallenge(1, c, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.OpenChallenge(1, c, t0); err == nil {
+		t.Error("the same challenge was opened twice")
+	}
+	if res, _ := l.Verify(1, answer(t, shares[0], c), t0); res.Outcome != Verified {
+		t.Error("the opened challenge did not verify")
+	}
+}
+
+func TestExpiredChallengeShownAsExpired(t *testing.T) {
+	l, _, _ := fixture(t)
+	l.IssueChallenge(1, t0)
+	st := l.Status(t0.Add(ChallengeLifetime + time.Hour)).Holders[0]
+	if st.Pending || st.Emailed || !st.Expired {
+		t.Errorf("status of an expired challenge: %+v", st)
 	}
 }
 
@@ -416,7 +470,7 @@ func TestAdvance(t *testing.T) {
 	later := t0.Add(30 * day)
 	labels := []string{"Holder 1", "Holder 3", "Holder 4"}
 	newSeed, _ := kit.SigningSeed(secret, id)
-	if err := l.Advance(2, keys, labels, fp, lockKey, newSeed, "lost USB stick", []string{"aa"}, later); err != nil {
+	if err := l.Advance(2, keys, labels, fp, lockKey, newSeed, "lost USB stick", []string{"a.sckit"}, later); err != nil {
 		t.Fatal(err)
 	}
 
@@ -481,8 +535,10 @@ func TestCalendar(t *testing.T) {
 	if !strings.Contains(ics, `SUMMARY:Share check-in: Holder 1\; the family\, etc.`) {
 		t.Error("label not escaped")
 	}
-	// Holder 2 passed today, so their event is a year out; the others are due now.
-	if !strings.Contains(ics, "DTSTART;VALUE=DATE:20271214") || strings.Count(ics, "DTSTART;VALUE=DATE:20261214") != 2 {
+	// Holder 2 passed today, so their event is a year out; the others are due
+	// now. Dates are the owner's local calendar days.
+	if !strings.Contains(ics, "DTSTART;VALUE=DATE:"+t0.AddDate(1, 0, 0).Local().Format("20060102")) ||
+		strings.Count(ics, "DTSTART;VALUE=DATE:"+t0.Local().Format("20060102")) != 2 {
 		t.Errorf("unexpected dates in:\n%s", ics)
 	}
 	for line := range strings.SplitSeq(strings.TrimSuffix(ics, "\r\n"), "\r\n") {

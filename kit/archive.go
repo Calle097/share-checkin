@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -38,10 +39,43 @@ type Summary struct {
 	Skipped []string // inputs that are not regular files, such as links
 }
 
+// ArchiveOptions adjust WriteArchive.
+type ArchiveOptions struct {
+	// Exclude lists files to leave out, such as the kit being written when
+	// it sits inside a folder that is being locked.
+	Exclude []string
+	// AllowSkipped lets the archive be written even if some inputs are not
+	// regular files (links, junctions, devices, cloud placeholders). By
+	// default WriteArchive refuses, so nothing is left out silently.
+	AllowSkipped bool
+}
+
+// SamePath reports whether two paths name the same file, ignoring case on
+// systems whose file names usually ignore it.
+func SamePath(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
 // WriteArchive writes the given files and folders to w as a zip archive.
 // Folders are included with everything inside them, under their own name.
 // It only reads its inputs.
-func WriteArchive(w io.Writer, paths []string) (Summary, error) {
+func WriteArchive(w io.Writer, paths []string, options ...ArchiveOptions) (Summary, error) {
+	var opts ArchiveOptions
+	if len(options) > 0 {
+		opts = options[0]
+	}
+	excluded := func(p string) bool {
+		for _, x := range opts.Exclude {
+			if SamePath(p, x) {
+				return true
+			}
+		}
+		return false
+	}
 	type entry struct {
 		name string
 		path string
@@ -78,6 +112,7 @@ func WriteArchive(w io.Writer, paths []string) (Summary, error) {
 			return sum, fmt.Errorf("kit: can't lock a whole drive: %s", p)
 		}
 		switch {
+		case excluded(abs):
 		case info.Mode().IsRegular():
 			if err := add(base, abs, info); err != nil {
 				return sum, err
@@ -87,7 +122,7 @@ func WriteArchive(w io.Writer, paths []string) (Summary, error) {
 				if err != nil {
 					return err
 				}
-				if d.IsDir() {
+				if d.IsDir() || excluded(path) {
 					return nil
 				}
 				if !d.Type().IsRegular() {
@@ -110,6 +145,10 @@ func WriteArchive(w io.Writer, paths []string) (Summary, error) {
 		default:
 			sum.Skipped = append(sum.Skipped, abs)
 		}
+	}
+	if len(sum.Skipped) > 0 && !opts.AllowSkipped {
+		return sum, fmt.Errorf("kit: %d item(s) are not regular files (links, junctions, devices or cloud placeholders) and would be left out, such as %s",
+			len(sum.Skipped), sum.Skipped[0])
 	}
 	if len(entries) == 0 {
 		return sum, errors.New("kit: nothing to lock")
@@ -146,8 +185,8 @@ func WriteArchive(w io.Writer, paths []string) (Summary, error) {
 // Files are first written to a temporary folder next to dir, which is
 // renamed to dir only if everything succeeds. Names that could escape the
 // folder, links and anything over the limits are refused.
-func ExtractArchive(data []byte, dir string, lim Limits) (Summary, error) {
-	var sum Summary
+func ExtractArchive(data []byte, dir string, lim Limits) (sum Summary, err error) {
+	dir = filepath.Clean(dir) // "out\" would otherwise make the final rename fail
 	if _, err := os.Lstat(dir); err == nil {
 		return sum, fmt.Errorf("kit: %s already exists; choose a new folder", dir)
 	}
@@ -170,7 +209,10 @@ func ExtractArchive(data []byte, dir string, lim Limits) (Summary, error) {
 	ok := false
 	defer func() {
 		if !ok {
-			os.RemoveAll(tmp)
+			// Decrypted files must not be left behind unnoticed.
+			if rmErr := os.RemoveAll(tmp); rmErr != nil {
+				err = fmt.Errorf("%w (also, the partly extracted folder %s could not be removed: delete it yourself)", err, tmp)
+			}
 		}
 	}()
 

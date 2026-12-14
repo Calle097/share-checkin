@@ -155,8 +155,13 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 	keyPath := *keyOut
 	if keyPath == "" {
 		keyPath = filepath.Join(*out, "ledger-key.txt")
-	} else if _, err := os.Lstat(keyPath); err == nil {
-		return fmt.Errorf("%s already exists; choose a new name so nothing is overwritten", keyPath)
+	} else {
+		if _, err := os.Lstat(keyPath); err == nil {
+			return fmt.Errorf("%s already exists; choose a new name so nothing is overwritten", keyPath)
+		}
+		if info, err := os.Stat(filepath.Dir(keyPath)); err != nil || !info.IsDir() {
+			return fmt.Errorf("the folder for %s doesn't exist", keyPath)
+		}
 	}
 	if *k < 2 || *n < *k || *n > 255 {
 		return fmt.Errorf("need 2 <= k <= n <= 255 (got k=%d, n=%d)", *k, *n)
@@ -174,6 +179,17 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("%s already exists; choose a new folder so nothing is overwritten", *out)
 	}
 	sharesDir := filepath.Join(*out, "shares")
+	// If anything fails from here on, remove what was written: a full set
+	// of shares must never be left lying around.
+	ok, keyWritten := false, false
+	defer func() {
+		if !ok {
+			os.RemoveAll(*out)
+			if keyWritten && *keyOut != "" {
+				os.Remove(keyPath) // only the key file this run made
+			}
+		}
+	}()
 
 	secret := make([]byte, share.ValueSize)
 	defer clear(secret)
@@ -210,10 +226,12 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 	if err := writeKeyFile(keyPath, key, l.SetLabel()); err != nil {
 		return err
 	}
+	keyWritten = true
 	ledgerPath := filepath.Join(*out, "ledger.json")
 	if err := l.Save(ledgerPath); err != nil {
 		return err
 	}
+	ok = true
 
 	fmt.Fprintln(stdout, banner)
 	fmt.Fprintf(stdout, "\nCreated set %s: %d shares, any %d rebuild the key.\n", l.SetLabel(), *n, *k)
@@ -519,8 +537,12 @@ func checkAgainstLedger(path, keyPath string, secret []byte, s share.Share) erro
 	if err != nil {
 		return err
 	}
-	if l.SetLabel() != s.SetLabel() {
-		return fmt.Errorf("the shares are from set %s, the ledger is for set %s", s.SetLabel(), l.SetLabel())
+	id, err := l.SetIDBytes()
+	if err != nil {
+		return err
+	}
+	if id != s.SetID { // compare the full set IDs, not just the short labels
+		return fmt.Errorf("the shares are from set %s, the ledger is for another set (%s)", s.SetLabel(), l.SetLabel())
 	}
 	ok, err := l.MatchesSecret(secret)
 	if err != nil {
@@ -620,17 +642,46 @@ func loadLedger(path, keyPath string) (*ledger.Ledger, error) {
 	return ledger.LoadWithKey(path, key)
 }
 
-// writeKeyFile writes a new ledger key file, refusing to overwrite one.
-func writeKeyFile(path string, k ledger.Key, setLabel string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+// checkNotStale refuses a ledger that is older than the kits it lists: if
+// a recorded kit file has a higher epoch than the ledger, a reshare has
+// happened since, and this ledger is an old copy (a restored backup, say).
+// Using it would lock new kits that the revoked shares could open.
+func checkNotStale(l *ledger.Ledger) error {
+	id, err := l.SetIDBytes()
 	if err != nil {
 		return err
 	}
-	if _, err := f.WriteString(ledger.FormatKeyFile(k, setLabel)); err != nil {
+	for _, rec := range l.Kits {
+		h, _, err := kit.Inspect(rec.Path)
+		if err == nil && h.SetID == id && h.Epoch > l.Epoch {
+			return fmt.Errorf("this ledger is out of date: the kit %s is version %d, but the ledger is version %d "+
+				"(is it an old backup?). Use the current ledger; if it is lost, make a new one with rebuild-ledger",
+				rec.Path, h.Epoch, l.Epoch)
+		}
+	}
+	return nil
+}
+
+// createExclusive creates path for writing, failing if it already exists.
+func createExclusive(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%s already exists; choose a new name so nothing is overwritten", path)
+		}
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
 		f.Close()
+		os.Remove(path)
 		return err
 	}
 	return f.Close()
+}
+
+// writeKeyFile writes a new ledger key file, refusing to overwrite one.
+func writeKeyFile(path string, k ledger.Key, setLabel string) error {
+	return createExclusive(path, []byte(ledger.FormatKeyFile(k, setLabel)))
 }
 
 func loadLedgerAndHolder(fs *flag.FlagSet, ledgerPath, keyPath string, holder int) (*ledger.Ledger, *ledger.Holder, error) {
@@ -712,6 +763,9 @@ func cmdVerify(args []string, stdout, stderr io.Writer) error {
 			return saveErr
 		}
 	}
+	if errors.Is(err, ledger.ErrMalformedCode) {
+		return fmt.Errorf("%q isn't a 6-digit code; no attempt was used. Check what they read out and try again", *code)
+	}
 	if err != nil {
 		return err
 	}
@@ -724,7 +778,7 @@ func cmdVerify(args []string, stdout, stderr io.Writer) error {
 	case ledger.Failed:
 		fmt.Fprintf(stdout, "\nFailed: %s could not answer in %d tries.\n", h.Label, ledger.MaxAttempts)
 		fmt.Fprintln(stdout, "Their share may be lost or damaged. Talk to them; if it is gone, reshare")
-		fmt.Fprintln(stdout, "(resharing is not built yet in this proof of concept).")
+		fmt.Fprintln(stdout, "(share-checkin reshare) so the lost share stops working.")
 	}
 	return nil
 }
@@ -753,6 +807,9 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 	} else {
 		fmt.Fprintln(stdout, "WARNING: the ledger is not encrypted. Run: share-checkin encrypt-ledger -ledger <ledger> -key-out <new key file>")
 	}
+	if err := checkNotStale(l); err != nil {
+		fmt.Fprintln(stdout, "WARNING: "+err.Error())
+	}
 	fmt.Fprintln(stdout)
 
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
@@ -772,6 +829,8 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 			state += " (challenge emailed)"
 		case h.Pending:
 			state += " (challenge open)"
+		case h.Expired:
+			state += " (challenge expired)"
 		}
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\n", h.Index, h.Label, state, last, due)
 	}
@@ -789,19 +848,31 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 	if len(l.Kits) > 0 {
 		fmt.Fprintf(stdout, "\nKits (%d):\n", len(l.Kits))
 		missing := l.MissingFromBundles()
+		id, _ := l.SetIDBytes()
 		for _, k := range l.Kits {
-			state := "current"
-			if k.Epoch != l.Epoch {
-				state = fmt.Sprintf("still on epoch %d: the old shares open it; delete it or lock its files again", k.Epoch)
-			} else if ids := missing[k.ID]; len(ids) > 0 {
-				nums := make([]string, len(ids))
-				for i, id := range ids {
-					nums[i] = strconv.Itoa(id)
+			// Describe what is actually at the path, not just the record.
+			h, fileID, err := kit.Inspect(k.Path)
+			var state string
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				state = "not found at this path"
+			case err != nil:
+				state = "can't be read: " + err.Error()
+			case h.SetID != id || fileID != k.ID:
+				state = "the file at this path is a different kit than the one recorded"
+			case h.Epoch > l.Epoch:
+				state = fmt.Sprintf("newer (version %d) than this ledger: this ledger is out of date", h.Epoch)
+			case h.Epoch < l.Epoch:
+				state = fmt.Sprintf("still on version %d: the old shares open it; delete it or lock its files again", h.Epoch)
+			default:
+				state = "current"
+				if ids := missing[k.ID]; len(ids) > 0 {
+					nums := make([]string, len(ids))
+					for i, n := range ids {
+						nums[i] = strconv.Itoa(n)
+					}
+					state += "; not yet in the handover bundles of holder(s) " + strings.Join(nums, ", ")
 				}
-				state += "; not yet in the handover bundles of holder(s) " + strings.Join(nums, ", ")
-			}
-			if _, err := os.Stat(k.Path); err != nil {
-				state += " (not found at this path)"
 			}
 			fmt.Fprintf(stdout, "  %s  %s\n", k.Path, state)
 		}
@@ -815,6 +886,38 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stdout, ".")
 	}
 	return nil
+}
+
+// holderList reads a -holders value such as "1,3", naming each holder once
+// even if a number is repeated.
+func holderList(l *ledger.Ledger, list string) ([]*ledger.Holder, error) {
+	var out []*ledger.Holder
+	seen := map[int]bool{}
+	for part := range strings.SplitSeq(list, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil {
+			return nil, fmt.Errorf("-holders: %q is not a holder number", part)
+		}
+		h, err := l.Holder(n)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, h)
+		}
+	}
+	return out, nil
+}
+
+// renameFile is os.Rename; tests replace it to simulate failures.
+var renameFile = os.Rename
+
+// randomSuffix returns a short random string for temporary file names.
+func randomSuffix() string {
+	b := make([]byte, 4)
+	rand.Read(b)
+	return fmt.Sprintf("%x", b)
 }
 
 // listFlag collects a flag that may be given several times.
@@ -848,6 +951,9 @@ func cmdReshare(args []string, stdout, stderr io.Writer) error {
 	}
 	l, err := loadLedger(*ledgerPath, *keyPath)
 	if err != nil {
+		return err
+	}
+	if err := checkNotStale(l); err != nil {
 		return err
 	}
 
@@ -942,31 +1048,45 @@ func cmdReshare(args []string, stdout, stderr io.Writer) error {
 	}
 
 	// The kits to carry forward: the ledger's kits of this epoch, plus any
-	// named with -kit.
+	// named with -kit. Each file is checked now: one that exists but can't
+	// be read stops the reshare before anything changes.
 	type job struct {
-		path, id, tmp string
-		extra         bool // named with -kit, not yet in the ledger
+		path, id, tmp, backup string
+		record                bool // record it (again) in the ledger afterwards
 	}
 	var jobs []*job
 	var missing []string
-	seen := map[string]bool{}
+	have := func(p string) bool {
+		for _, j := range jobs {
+			if kit.SamePath(j.path, p) {
+				return true
+			}
+		}
+		return false
+	}
 	for _, rec := range l.Kits {
-		if rec.Epoch != l.Epoch {
+		if rec.Epoch != l.Epoch || have(rec.Path) {
 			continue
 		}
-		if _, id, err := kit.Inspect(rec.Path); err != nil || id != rec.ID {
-			missing = append(missing, rec.Path)
+		h, id, err := kit.Inspect(rec.Path)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			missing = append(missing, rec.Path+" (not found)")
+			continue
+		case err != nil:
+			return fmt.Errorf("nothing was changed: %w", err)
+		case h.SetID != setID || h.Epoch != l.Epoch:
+			missing = append(missing, rec.Path+" (the file there is not a current kit of this set)")
 			continue
 		}
-		jobs = append(jobs, &job{path: rec.Path, id: rec.ID})
-		seen[strings.ToLower(rec.Path)] = true
+		jobs = append(jobs, &job{path: rec.Path, id: id, record: id != rec.ID})
 	}
 	for _, p := range extraKits {
 		abs, err := filepath.Abs(p)
 		if err != nil {
 			return err
 		}
-		if seen[strings.ToLower(abs)] {
+		if have(abs) {
 			continue
 		}
 		h, id, err := kit.Inspect(abs)
@@ -976,8 +1096,7 @@ func cmdReshare(args []string, stdout, stderr io.Writer) error {
 		if h.SetID != setID || h.Epoch != l.Epoch {
 			return fmt.Errorf("nothing was changed: %s is not a kit of set %s, epoch %d", abs, l.SetLabel(), l.Epoch)
 		}
-		jobs = append(jobs, &job{path: abs, id: id, extra: true})
-		seen[strings.ToLower(abs)] = true
+		jobs = append(jobs, &job{path: abs, id: id, record: true})
 	}
 
 	// Verify every kit and prepare its re-wrapped copy. Nothing changes yet.
@@ -1003,28 +1122,67 @@ func cmdReshare(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("nothing was changed: %w", err)
 	}
 
-	// Commit: replace the kits, then move the ledger to the new epoch.
-	var rewrapped []string
+	// Commit, all or nothing. Each original kit is first moved aside to a
+	// backup name, then its re-wrapped copy takes its place. If any step,
+	// or saving the ledger, fails, everything done so far is put back. The
+	// backups are deleted only once the ledger is saved.
+	var done []*job
+	undo := func() (stuck []string) {
+		for i := len(done) - 1; i >= 0; i-- {
+			j := done[i]
+			os.Remove(j.path) // the re-wrapped copy
+			if err := renameFile(j.backup, j.path); err != nil {
+				stuck = append(stuck, j.backup+" -> "+j.path)
+			}
+		}
+		cleanup()
+		os.RemoveAll(*out)
+		return stuck
+	}
+	fail := func(err error) error {
+		if stuck := undo(); len(stuck) > 0 {
+			return fmt.Errorf("%v. Most changes were undone, but these original kits could not be moved back; "+
+				"rename them back yourself: %s", err, strings.Join(stuck, "; "))
+		}
+		return fmt.Errorf("nothing was changed: %w", err)
+	}
 	for _, j := range jobs {
-		if err := os.Rename(j.tmp, j.path); err != nil {
-			cleanup()
-			return fmt.Errorf("could not replace %s (%v); %d kits were already re-wrapped and the ledger was NOT updated. The new shares are in %s",
-				j.path, err, len(rewrapped), sharesDir)
+		j.backup = j.path + ".pre-reshare-" + randomSuffix()
+		if err := renameFile(j.path, j.backup); err != nil {
+			return fail(fmt.Errorf("could not move %s aside: %w", j.path, err))
+		}
+		if err := renameFile(j.tmp, j.path); err != nil {
+			if back := renameFile(j.backup, j.path); back != nil {
+				done = append(done, j) // let undo try again and report it
+			}
+			return fail(fmt.Errorf("could not replace %s: %w", j.path, err))
 		}
 		j.tmp = ""
-		rewrapped = append(rewrapped, j.id)
+		done = append(done, j)
+	}
+	var rewrapped []string
+	for _, j := range jobs {
+		rewrapped = append(rewrapped, j.path)
 	}
 	from := l.Epoch
 	if err := l.Advance(threshold, keys, labels, fp, newLockKey, newSeed, *reason, rewrapped, now()); err != nil {
-		return err
+		return fail(err)
 	}
 	for _, j := range jobs {
-		if j.extra {
+		if j.record {
 			l.RecordKit(j.id, j.path, l.Epoch, now())
 		}
 	}
 	if err := l.Save(*ledgerPath); err != nil {
-		return fmt.Errorf("the kits were re-wrapped but the ledger could not be saved (%v). The new shares are in %s", err, sharesDir)
+		return fail(fmt.Errorf("saving the ledger: %w", err))
+	}
+	// Committed. Remove the pre-reshare copies, which old shares can open.
+	var leftover []string
+	for _, j := range done {
+		os.Chmod(j.backup, 0o600) // a read-only file can't be deleted on Windows
+		if err := os.Remove(j.backup); err != nil {
+			leftover = append(leftover, j.backup)
+		}
 	}
 
 	fmt.Fprintln(stdout, banner)
@@ -1037,8 +1195,11 @@ func cmdReshare(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "  Kits re-wrapped for the new shares: %d\n", len(rewrapped))
 	for _, m := range missing {
-		fmt.Fprintf(stdout, "  NOT re-wrapped (not found): %s\n", m)
+		fmt.Fprintf(stdout, "  NOT re-wrapped: %s\n", m)
 		fmt.Fprintln(stdout, "    Only the old shares can open it. If you find it, delete it or lock its files again.")
+	}
+	for _, b := range leftover {
+		fmt.Fprintf(stdout, "  WARNING: could not delete the pre-reshare copy %s. The old shares open it: delete it yourself.\n", b)
 	}
 	fmt.Fprintf(stdout, `
 Next steps:
@@ -1072,7 +1233,7 @@ func cmdPage(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(*out, html, 0o600); err != nil {
+	if err := createExclusive(*out, html); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "Wrote the check-in page for set %s, share %d of %d, to %s.\n", s.SetLabel(), s.Index, s.Total, *out)
@@ -1085,6 +1246,7 @@ func cmdLock(args []string, stdout, stderr io.Writer) error {
 	ledgerPath := fs.String("ledger", "", "your ledger file (required): gives the lock key and records the kit")
 	keyPath := keyFlag(fs)
 	out := fs.String("out", "", "kit file to create, such as kit.sckit (required)")
+	allowSkipped := fs.Bool("allow-skipped", false, "lock even if some items (links, devices) can't be included")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1102,6 +1264,18 @@ func cmdLock(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("%s already exists; choose a new name so nothing is overwritten", *out)
 	}
 	l, err := loadLedger(*ledgerPath, *keyPath)
+	if err != nil {
+		return err
+	}
+	if !l.Encrypted() {
+		// A plain ledger could have been swapped for one with someone
+		// else's lock key, and nothing would show it.
+		return errors.New("this ledger is not encrypted; run encrypt-ledger on it first, then lock with its key")
+	}
+	if err := checkNotStale(l); err != nil {
+		return err
+	}
+	outAbs, err := filepath.Abs(*out)
 	if err != nil {
 		return err
 	}
@@ -1123,10 +1297,20 @@ func cmdLock(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	// Write to a temporary file and rename it at the end, so a failure
-	// never leaves a half-written kit behind.
-	tmp, err := os.CreateTemp(filepath.Dir(*out), "."+filepath.Base(*out)+".partial-*")
+	// Claim the name first, so nothing else can take it meanwhile. Write to
+	// a temporary file and rename it over the placeholder at the end, so a
+	// failure never leaves a half-written kit behind.
+	placeholder, err := os.OpenFile(outAbs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%s already exists; choose a new name so nothing is overwritten", *out)
+		}
+		return err
+	}
+	placeholder.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(outAbs), "."+filepath.Base(outAbs)+".partial-*")
+	if err != nil {
+		os.Remove(outAbs)
 		return err
 	}
 	ok := false
@@ -1134,6 +1318,7 @@ func cmdLock(args []string, stdout, stderr io.Writer) error {
 		if !ok {
 			tmp.Close()
 			os.Remove(tmp.Name())
+			os.Remove(outAbs)
 		}
 	}()
 	bw := bufio.NewWriterSize(tmp, 1<<20)
@@ -1141,7 +1326,12 @@ func cmdLock(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	sum, err := kit.WriteArchive(w, inputs)
+	// The kit being written may sit inside a folder being locked: leave it
+	// (and its placeholder) out.
+	sum, err := kit.WriteArchive(w, inputs, kit.ArchiveOptions{
+		Exclude:      []string{tmp.Name(), outAbs},
+		AllowSkipped: *allowSkipped,
+	})
 	if err != nil {
 		return err
 	}
@@ -1160,19 +1350,17 @@ func cmdLock(args []string, stdout, stderr io.Writer) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp.Name(), *out); err != nil {
+	if err := os.Rename(tmp.Name(), outAbs); err != nil {
 		return err
 	}
 	ok = true
 
 	// Remember the kit, so a reshare can find and re-wrap it.
 	var warning string
-	if abs, err := filepath.Abs(*out); err != nil {
-		warning = err.Error()
-	} else if _, id, err := kit.Inspect(abs); err != nil {
+	if _, id, err := kit.Inspect(outAbs); err != nil {
 		warning = err.Error()
 	} else {
-		l.RecordKit(id, abs, l.Epoch, now())
+		l.RecordKit(id, outAbs, l.Epoch, now())
 		if err := l.Save(*ledgerPath); err != nil {
 			warning = err.Error()
 		}
@@ -1271,7 +1459,7 @@ func cmdCalendar(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(*out, []byte(l.Calendar(now())), 0o644); err != nil {
+	if err := createExclusive(*out, []byte(l.Calendar(now()))); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "Wrote %d check-in reminders to %s. Open it to add them to your calendar.\n", l.Total, *out)

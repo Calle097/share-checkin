@@ -42,7 +42,12 @@
       show(message, "The number has 10 digits. Check it and try again.", true);
       return;
     }
-    const r = globalThis.shareCheckin.answer(shareText, digits);
+    let r;
+    try {
+      r = globalThis.shareCheckin.answer(shareText, digits);
+    } catch (e) {
+      r = { error: String(e) }; // the engine stopped working
+    }
     if (r.error) {
       show(message, r.badChallenge
         ? "That number doesn't look right: a digit is probably mistyped. Check it and try again."
@@ -63,6 +68,7 @@
   const addTyped = byId("add-share-text");
   const shareList = byId("share-list");
   const shareStatus = byId("share-status");
+  const clearShares = byId("clear-shares");
   const unlockButton = byId("unlock");
   const recMessage = byId("recovery-message");
   const recResult = byId("recovery-result");
@@ -88,30 +94,27 @@
     "unsafe": "The locked file contains files with unsafe names, so this page won't hand it over.",
   };
 
+  // addShare adds a share from a file's text or a typed code. It returns
+  // "" if the share was added, or else what went wrong, for the caller to
+  // show; a share already added is not an error.
   function addShare(text, from, typed) {
     const info = globalThis.shareCheckin.parseShare(text);
     if (info.error) {
-      show(recMessage, typed
+      return typed
         ? "That code isn't a valid share. Check it for typos."
-        : from + " doesn't contain a share.", true);
-      return false;
+        : from + " doesn't contain a share.";
     }
     if (info.setLabel !== own.setLabel) {
-      show(recMessage, `${from} is a share for another set (${info.setLabel}), not this one (${own.setLabel}).`, true);
-      return false;
+      return `${from} is a share for another set (${info.setLabel}), not this one (${own.setLabel}).`;
     }
     if (info.epoch !== own.epoch) {
-      show(recMessage, `${from} is version ${info.epoch} of this set, but this page is version ${own.epoch}. Use pages of the same, newest version.`, true);
-      return false;
+      return `${from} is version ${info.epoch} of this set, but this page is version ${own.epoch}. Use pages of the same, newest version.`;
     }
-    if (shares.has(info.index)) {
-      show(recMessage, `Share ${info.index} is already added.`, false);
-      return true;
+    if (!shares.has(info.index)) {
+      shares.set(info.index, info.text);
+      render();
     }
-    shares.set(info.index, info.text);
-    show(recMessage, "", false);
-    render();
-    return true;
+    return "";
   }
 
   function render() {
@@ -127,6 +130,7 @@
       ? `${have} shares added: enough to unlock.`
       : `${have} of the ${need} shares needed. Add ${need - have} more.`;
     unlockButton.disabled = !(kitFile && have >= need);
+    clearShares.hidden = have <= 1;
     recResult.hidden = true;
   }
 
@@ -136,22 +140,36 @@
     render();
   });
 
+  // Every file's problem is shown, so a good file chosen after a bad one
+  // doesn't hide the bad one.
   shareFiles.addEventListener("change", async () => {
+    const problems = [];
     for (const f of shareFiles.files) {
       if (f.size > 16 * 1024 * 1024) {
-        show(recMessage, `${f.name} is too large to be a share file.`, true);
+        problems.push(`${f.name} is too large to be a share file.`);
         continue;
       }
-      addShare(await f.text(), f.name, false);
+      const problem = addShare(await f.text(), f.name, false);
+      if (problem) problems.push(problem);
     }
     shareFiles.value = "";
+    show(recMessage, problems.join(" "), problems.length > 0);
   });
 
   addTyped.addEventListener("click", () => {
     const text = shareTyped.value.trim();
-    if (text && addShare(text, "That code", true)) {
-      shareTyped.value = "";
-    }
+    if (!text) return;
+    const problem = addShare(text, "That code", true);
+    show(recMessage, problem, problem !== "");
+    if (!problem) shareTyped.value = "";
+  });
+
+  // Back to this page's own share only, for when a wrong page was added.
+  clearShares.addEventListener("click", () => {
+    shares.clear();
+    shares.set(own.index, own.text);
+    show(recMessage, "", false);
+    render();
   });
 
   unlockButton.addEventListener("click", () => {

@@ -29,7 +29,9 @@ func (l *Ledger) Calendar(now time.Time) string {
 		line("BEGIN:VEVENT")
 		line(fmt.Sprintf("UID:%s-%d-%d@share-checkin", l.SetID, l.Epoch, st.Index))
 		line("DTSTAMP:" + stamp)
-		line("DTSTART;VALUE=DATE:" + due.UTC().Format("20060102"))
+		// All-day dates are "floating": they mean the owner's own calendar
+		// day, so use local time, as status does.
+		line("DTSTART;VALUE=DATE:" + due.Local().Format("20060102"))
 		line("SUMMARY:" + escapeText("Share check-in: "+st.Label))
 		line("DESCRIPTION:" + escapeText(fmt.Sprintf(
 			"Set %s, share %d. Run: share-checkin challenge -ledger <your ledger> -holder %d",

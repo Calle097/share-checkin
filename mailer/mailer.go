@@ -68,7 +68,8 @@ func (s Settings) tlsConfig(hostport string) *tls.Config {
 	return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, RootCAs: s.RootCAs}
 }
 
-const timeout = 30 * time.Second
+// timeout bounds connecting and each exchange; tests shorten it.
+var timeout = 30 * time.Second
 
 // Message is an outgoing plain-text email.
 type Message struct {
@@ -91,16 +92,18 @@ func NewMessageID(from string) string {
 	return "<" + hex.EncodeToString(b) + ".share-checkin@" + domain + ">"
 }
 
-// format renders the message: plain UTF-8 text, nothing else.
-func (m Message) format(from string, now time.Time) ([]byte, error) {
-	for _, v := range []string{m.To, m.Subject, m.MessageID} {
+// format renders the message: plain UTF-8 text, nothing else. The From and
+// To headers are written from the parsed addresses, never copied as given,
+// so nothing in them can add a header line.
+func (m Message) format(from, to *mail.Address, now time.Time) ([]byte, error) {
+	for _, v := range []string{m.Subject, m.MessageID} {
 		if strings.ContainsAny(v, "\r\n") {
 			return nil, errors.New("mailer: line breaks are not allowed in headers")
 		}
 	}
 	var b strings.Builder
-	b.WriteString("From: " + from + "\r\n")
-	b.WriteString("To: " + m.To + "\r\n")
+	b.WriteString("From: " + from.String() + "\r\n")
+	b.WriteString("To: " + to.String() + "\r\n")
 	b.WriteString("Subject: " + mime.QEncoding.Encode("utf-8", m.Subject) + "\r\n")
 	b.WriteString("Date: " + now.Format(time.RFC1123Z) + "\r\n")
 	b.WriteString("Message-ID: " + m.MessageID + "\r\n")
@@ -121,33 +124,41 @@ func Send(s Settings, password string, m Message) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
+	if strings.ContainsAny(m.To, "\r\n") {
+		return errors.New("mailer: line breaks are not allowed in headers")
+	}
 	to, err := mail.ParseAddress(m.To)
 	if err != nil {
 		return fmt.Errorf("mailer: bad recipient %q: %w", m.To, err)
 	}
 	from, _ := mail.ParseAddress(s.From)
-	data, err := m.format(s.From, time.Now())
+	data, err := m.format(from, to, time.Now())
 	if err != nil {
 		return err
 	}
 
 	host, _, _ := net.SplitHostPort(s.SMTP)
 	dialer := &net.Dialer{Timeout: timeout}
+	// The whole exchange has a deadline, so a server that accepts the
+	// connection and then says nothing can't make this hang.
+	deadline := time.Now().Add(3 * timeout)
 	var c *smtp.Client
 	if s.SMTPImplicitTLS {
 		conn, err := tls.DialWithDialer(dialer, "tcp", s.SMTP, s.tlsConfig(s.SMTP))
 		if err != nil {
 			return fmt.Errorf("mailer: connecting to %s: %w", s.SMTP, err)
 		}
+		conn.SetDeadline(deadline)
 		if c, err = smtp.NewClient(conn, host); err != nil {
 			conn.Close()
-			return err
+			return fmt.Errorf("mailer: talking to %s: %w", s.SMTP, err)
 		}
 	} else {
 		conn, err := dialer.Dial("tcp", s.SMTP)
 		if err != nil {
 			return fmt.Errorf("mailer: connecting to %s: %w", s.SMTP, err)
 		}
+		conn.SetDeadline(deadline) // also covers the TLS connection layered on it
 		if c, err = smtp.NewClient(conn, host); err != nil {
 			conn.Close()
 			return err
@@ -181,5 +192,8 @@ func Send(s Settings, password string, m Message) error {
 	if err := w.Close(); err != nil {
 		return err
 	}
-	return c.Quit()
+	// The server accepted the message when the data was closed. Saying
+	// goodbye is a courtesy: if it fails, the message was still sent.
+	c.Quit()
+	return nil
 }

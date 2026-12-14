@@ -30,11 +30,12 @@ func Inspect(path string) (Header, string, error) {
 // key, the header updated to the new epoch, and a new signature. The old
 // lock key can't open the copy.
 //
-// It first verifies the whole kit, including its signature, with the old
-// keys, so a damaged or forged kit is never carried forward. The copy is
-// written to a temporary file next to path, whose name is returned; the
-// caller renames it over path to commit, or removes it to abandon. The
-// original is not touched.
+// It reads the kit once: every chunk is verified (with the old keys,
+// signature included) as it is copied, so exactly the bytes that were
+// verified are carried forward, and a damaged or forged kit is never
+// carried forward. The copy is written to a temporary file next to path,
+// whose name is returned; the caller renames it over path to commit, or
+// removes it to abandon. The original is not touched.
 func RewrapToTemp(path string, oldKey hpke.PrivateKey, oldVerify *mldsa.PublicKey,
 	newLockKey []byte, newSigner *mldsa.PrivateKey, nh Header) (string, error) {
 	pk, err := ParseLockKey(newLockKey)
@@ -63,16 +64,7 @@ func RewrapToTemp(path string, oldKey hpke.PrivateKey, oldVerify *mldsa.PublicKe
 	}
 	defer clear(dk)
 
-	// Verify every chunk and the signature before carrying the kit forward.
-	verify, err := l.contents(dk, oldVerify)
-	if err != nil {
-		return "", err
-	}
-	if _, err := io.Copy(io.Discard, verify); err != nil {
-		return "", fmt.Errorf("%s: %w", path, err)
-	}
-
-	// Seal the same data key to the new lock key, under a new header.
+	// The new header: the same data key, sealed to the new lock key.
 	enc, sender, err := hpke.NewSender(pk, suiteKDF, suiteAEAD, []byte(hpkeInfo))
 	if err != nil {
 		return "", fmt.Errorf("kit: %w", err)
@@ -98,13 +90,16 @@ func RewrapToTemp(path string, oldKey hpke.PrivateKey, oldVerify *mldsa.PublicKe
 	if _, err := bw.Write(append(bytes.Clone(signed), make([]byte, SignatureSize)...)); err != nil {
 		return fail(err)
 	}
-	// Copy the encrypted chunks byte for byte from the original, hashing
-	// them for the new signature.
-	if _, err := f.Seek(l.headerLen(), io.SeekStart); err != nil {
+
+	// One pass: verify every chunk and the old signature, while copying each
+	// chunk as read into the new kit and into the new signature's hash.
+	verify, err := l.contents(dk, oldVerify)
+	if err != nil {
 		return fail(err)
 	}
-	if _, err := io.Copy(bw, io.TeeReader(f, digest)); err != nil {
-		return fail(err)
+	verify.copyTo = io.MultiWriter(bw, digest)
+	if _, err := io.Copy(io.Discard, verify); err != nil {
+		return fail(fmt.Errorf("%s: %w", path, err))
 	}
 	if err := bw.Flush(); err != nil {
 		return fail(err)

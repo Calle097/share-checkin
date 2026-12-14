@@ -1,6 +1,6 @@
 # share-checkin design
 
-> **Proof of concept.** This document describes an experiment to explore one idea (serverless share check-ins), not a finished product. It has not been reviewed by a cryptographer, the formats may change incompatibly without notice, and nothing here should protect real secrets. The project is independent: it was designed from scratch, not based on any of the tools in [PRIOR-ART.md](PRIOR-ART.md).
+> **Proof of concept.** This document describes an experiment to explore one idea (serverless share check-ins), not a finished product. It has not been reviewed by a cryptographer (an independent review by separate AI reviewers was done and its findings fixed, section 8, but that is not an audit), the formats may change incompatibly without notice, and nothing here should protect real secrets. The project is independent: it was designed from scratch, not based on any of the tools in [PRIOR-ART.md](PRIOR-ART.md).
 
 ## 1. The problem
 
@@ -106,10 +106,10 @@ This is the same construction as the codes from an authenticator app (HOTP, RFC 
 
 | Rule | Value | Why |
 |---|---|---|
-| Attempts per challenge | 3 | Wrong guesses are limited: 3 in a million chance per challenge. After 3 wrong codes the challenge is burned and the holder is marked **failed**. |
+| Attempts per challenge | 3 | Wrong guesses are limited: 3 in a million chance per challenge. After 3 wrong codes the challenge is burned and the holder is marked **failed**. Something that isn't six digits at all is taken as a typo and uses no attempt. |
 | Challenge lifetime | 14 days | Old challenges don't linger. |
 | Reuse | never, per holder | An answer recorded once is useless later. |
-| New challenge | replaces any open one | Only one challenge per holder is valid at a time. |
+| New challenge | replaces any open one | Only one challenge per holder is valid at a time. An expired challenge is shown as expired, not as still open. |
 | Check-in interval | 365 days by default | Configurable per split. |
 | "Due soon" window | 30 days before due | |
 
@@ -201,13 +201,15 @@ The suite is the hybrid **ML-KEM-768 + X25519** KEM (`MLKEM768X25519` in Go's `c
 
 **Safety rules in the tool:**
 
-- `lock` only reads its inputs and writes a new kit file through a temporary file that is renamed at the end. It never overwrites, and it never changes or deletes the originals.
+- `lock` only reads its inputs and writes a new kit file through a temporary file that is renamed at the end. It never overwrites, and it never changes or deletes the originals. It claims the output name first, so nothing else can take it meanwhile, and a kit written into a folder that is being locked leaves itself out.
+- `lock` refuses to leave anything out silently. If an input folder holds something that can't go into a kit (a link, a device), it stops and lists it; `-allow-skipped` locks the rest anyway and still lists what was skipped.
+- `lock` refuses an unencrypted ledger and an out-of-date one (section 6.11), because the lock key comes from the ledger.
 - `unlock` decrypts and verifies the **whole** kit before extracting anything. It then extracts into a **new** folder, through a temporary folder that is renamed only on success.
 - Shares for unlocking can be the text files or the holders' HTML pages.
 
 **Hostile kits.** The lock key is public, so anyone who has it can *encrypt* a kit for the set. Kits are therefore **signed** (section 6.13), and a kit without the owner's signature is refused. As a second line of defence, extraction still treats archives as untrusted:
 
-- names that could escape the folder are refused: `..`, absolute paths, drive letters, and Windows device names and alternate data streams;
+- names that could escape the folder are refused: `..`, absolute paths, drive letters, and Windows device names (including `CONIN$`, `CONOUT$`, `COM0` and `LPT0`) and alternate data streams;
 - symbolic links are refused;
 - files are created only if they don't already exist;
 - total size and entry count are capped, measured on the actual bytes written rather than the archive's own claims.
@@ -221,7 +223,7 @@ The suite is the hybrid **ML-KEM-768 + X25519** KEM (`MLKEM768X25519` in Go's `c
 Any holder's page can open a kit, so heirs need no program, only a browser. The page has a **"Recover the locked files"** section, collapsed by default and clearly separate from the check-in, which says that a check-in never asks for this.
 
 1. Choose the locked kit file (`.sckit`).
-2. Add the other holders' pages or share files with a file picker, or type a share code from a printed copy. The page's own share is already counted. Each share is checked as it's added: a share from another set, a duplicate, or a code with a typo gets a plain-language message.
+2. Add the other holders' pages or share files with a file picker, or type a share code from a printed copy (over several lines, with or without dashes, is fine). The page's own share is already counted. Each share is checked as it's added: a share from another set, a duplicate, or a code with a typo gets a plain-language message, and when several files are chosen at once, every problem is shown. **Remove the added shares** starts over with the page's own share.
 3. Once enough shares are added, **Unlock** rebuilds the secret and decrypts the kit. As in the command-line tool, nothing is shown until the whole kit has verified.
 4. The page lists the files inside and offers the archive as a zip download, `set-<label>-files.zip`. The operating system opens it like any other zip.
 
@@ -242,19 +244,25 @@ share-checkin reshare -ledger ledger.json -out new-folder [-remove 2] [-add "Hol
 
 1. Rebuild the current secret from *k* shares of the current epoch, and check it against the ledger's fingerprint.
 2. Make a **brand-new random secret** for epoch *e* + 1 and split it for the new holder list and threshold. The set ID stays the same; the epoch number goes up. Holders keep their labels; numbering follows the new list.
-3. **Kits.** `lock` records every kit it makes in the ledger, with its path and an ID derived from the kit's salt. The reshare takes every recorded kit of the current epoch, plus any named with `-kit`. Each one is **fully verified** and a **re-wrapped** copy is prepared next to it:
-   - the encrypted chunks are copied byte for byte;
-   - only the 48-byte sealed data key is re-sealed to the new lock key, and the header's epoch is updated.
+3. **Kits.** `lock` records every kit it makes in the ledger, with its path and an ID derived from the kit's salt. Records are kept **by path**: a copy of a kit named with `-kit` gets a record of its own and never takes over the original's. The reshare takes every recorded kit of the current epoch, plus any named with `-kit`. A recorded kit that is missing is listed; one that is there but can't be read stops the reshare before anything changes. Each kit is **fully verified** and a **re-wrapped** copy is prepared next to it, in a single pass over the file:
+   - the encrypted chunks are copied byte for byte, as they are read and verified;
+   - only the 48-byte sealed data key is re-sealed to the new lock key, and the header's epoch is updated;
+   - the new signature is written last (section 6.13).
 
    No file contents are decrypted to disk or re-encrypted.
-4. **Commit, only once all of the above succeeded:**
+4. **Commit, only once all of the above succeeded, and all or nothing:**
    - write the new shares and pages;
-   - replace each kit by renaming its re-wrapped copy over it;
-   - move the ledger to the new epoch: new check keys, lock key and fingerprint, with the old epoch kept in its history along with the reason.
+   - for each kit, move the original aside to a backup name, then rename its re-wrapped copy into place;
+   - move the ledger to the new epoch (new check keys, lock key and fingerprint, with the old epoch kept in its history along with the reason) and save it;
+   - only then delete the backups. If a backup can't be deleted, the tool says so, because the old shares open it.
+
+   If any step of the commit fails, everything done so far is put back: the original kits return to their names, the new shares are deleted, and the ledger stays as it was.
 
 **Why a new secret, not a re-split of the old one.** Re-splitting the same secret (proactive refresh) makes old and new shares incompatible with each other, but *k* old shares would still rebuild the secret and open everything. With a new secret, even *k* old shares open nothing current.
 
-**Failure changes nothing.** If a share is wrong, a kit is damaged or an option is invalid, the reshare stops before the commit step. The tests check that the ledger and every kit stay byte-for-byte identical, and that no folder or temporary file is left behind. One window remains: a crash *during* the final renames could leave some kits on the new epoch while the ledger still says the old one. Nothing is lost then, since the new shares are already written, but the ledger needs repair, which this proof of concept doesn't automate.
+**Failure changes nothing.** If a share is wrong, a kit is damaged or an option is invalid, the reshare stops before the commit step. If a rename fails during the commit, the commit is undone. The tests check both, including a simulated failure halfway through the renames: the ledger and every kit stay byte-for-byte identical, and no folder, temporary file or backup is left behind. One window remains: a crash or power cut *during* the commit can't be undone by the program itself. Nothing is lost then, since every original is either in place or under its `.pre-reshare-…` backup name, but putting things back is manual in this proof of concept.
+
+**An old ledger can't undo a reshare.** A restored backup of the ledger from before a reshare would still hold the old lock key: kits locked with it would open with the revoked shares. So `lock`, `reshare` and `handover` first look at the kits the ledger lists, and refuse if any of them is of a newer version than the ledger. `status` warns about it.
 
 **The limits of revocation without a server:**
 - Copies of a kit made before the reshare (backups, copies given to holders) are untouched and **still open with the old shares**. The tool says so, lists recorded kits it couldn't find, and tells holders to destroy old pages and printed copies.
@@ -275,7 +283,7 @@ The ledger holds the holder list, the check keys, open challenges, check-in hist
 - The envelope's other fields are the additional data, so changing the visible set label, for example, makes the ledger fail to open.
 - The key ID (4 bytes of a hash of the key) lets the tool say "this key file belongs to a different ledger" instead of "damaged".
 
-**Older ledgers.** Plain ledgers from earlier versions still load. `status` warns about them, and `encrypt-ledger` converts one.
+**Older ledgers.** Plain ledgers from earlier versions still load. `status` warns about them, and `encrypt-ledger` converts one. But when a key is given (with `-key` or the environment variable), a plain ledger is **refused**: someone may have put it in place of the encrypted one, with a lock key of their own. For the same reason `lock` never uses a plain ledger.
 
 **Losing the ledger or its key.** *k* shares determine the whole sharing polynomial, so they determine every share of the set (`shamir.Interpolate`). `rebuild-ledger` uses this to recompute every holder's share and from it their check key, plus the lock key and the fingerprint, then writes a new ledger with a new key file. Holders keep their pages and pass check-ins against the rebuilt ledger.
 
@@ -300,13 +308,14 @@ share-checkin handover -ledger ledger.json -shares <folder with share-N.txt/html
 
 **What's in each folder.** `handover` writes one folder per holder, such as `holder-2-Holder-B` (the label is added when it makes a safe name). It contains:
 - `share-N.html` and `share-N.txt`: the page and the printable share;
-- `kits/`: a copy of every kit of the current epoch that the ledger knows about. Each copy is verified by SHA-256 against the original, and same-named kits from different folders are kept apart;
+- `kits/`: a copy of every kit of the current epoch that the ledger knows about (one copy of each, even if the ledger knows it at several paths). Each copy is verified by SHA-256 against the original, and same-named kits from different folders are kept apart;
 - `READ-ME-FIRST.txt`: a plain-language note for the holder and for whoever may one day recover. It covers what each file is, how to keep it safe, what a check-in is (and that it never asks for anything else), and the recovery steps, with this holder's set label, version, holder number and threshold filled in.
 
 **Checks first, all or nothing.**
-- Each holder's share, read from the text file or the page, must produce that holder's check key in the ledger, so a page from before a reshare, or from another set, can't end up in a bundle.
+- Every share file copied into a bundle, the text file *and* the page, must produce that holder's check key in the ledger, so a page from before a reshare, or from another set, can't end up in a bundle, even next to a current text file.
+- An out-of-date ledger is refused (section 6.10), and a holder named twice in `-holders` gets one bundle.
 - If anything fails, no bundle folder is left behind.
-- Recorded kits that can't be found are reported, not silently dropped.
+- Recorded kits that can't be found are reported, not silently dropped. A kit that is there but can't be read stops the handover.
 
 **Keeping bundles current.** The ledger records which kits each holder's latest bundle contains. When you lock a new kit, `status` lists the holders whose bundles lack it, and `-holders` prepares new bundles for just those holders. A reshare starts the record afresh, because new pages have to be handed over anyway.
 
@@ -351,17 +360,19 @@ share-checkin email-check  -ledger L        # read the replies, verify the codes
 ```
 
 **The pieces:**
-- **Sending:** SMTP with Go's `net/smtp`. TLS is required: either from the start (port 465) or via STARTTLS, and the tool refuses to send to a server that offers neither.
-- **Reading:** a small IMAP client written for this project (Go has none). It signs in, opens the inbox with `EXAMINE`, which is **read-only**, searches by subject, and fetches with `BODY.PEEK[]`. It never marks, moves or deletes anything.
+- **Sending:** SMTP with Go's `net/smtp`. TLS is required: either from the start or via STARTTLS, and the tool refuses to send to a server that offers neither. `email-setup -smtp-tls` chooses: `auto` (TLS from the start on port 465, otherwise STARTTLS), `starttls` or `tls`. Every connection has a time limit, so a server that stops answering can't hang the tool.
+- **Reading:** a small IMAP client written for this project (Go has none). It signs in, opens the inbox with `EXAMINE`, which is **read-only**, searches by subject, and fetches with `BODY.PEEK[]`. It never marks, moves or deletes anything. Responses are size-limited: a message over 25 MB is read only as far as its header and reported to the owner, so one huge message can't stop the others being read. Replies are dated and ordered by when the server received them (IMAP `INTERNALDATE`), not by the sender's own Date header.
 - **Password:** never stored. It is read at run time from `SHARE_CHECKIN_MAIL_PASSWORD`. Providers' "app passwords" work. Providers that only allow OAuth sign-in (such as Outlook.com) are not supported by this proof of concept.
 - **Stored in the encrypted ledger:** the mail settings and the holders' addresses. A reshare carries them over.
 
 **The email** is plain text, with no links and no attachments, keeping to the phishing rules of section 7.5. It says which page to open and which number to type, and asks for a reply with only the code. Its subject carries a tag such as `Share check-in [4981-3D06 v1 #2]`, and the tool remembers its Message-ID. **It deliberately contains no six-digit number,** so a quoted copy in a reply can't be mistaken for the code.
 
+**Sending, without disturbing a check-in in progress.** A new challenge replaces the holder's open one only once its email has been sent, so a failed send leaves everything as it was. Without `-holders`, `email-send` also leaves out holders in the middle of a check-in, emailed or in person, and says so; naming a holder sends to them anyway. A holder named twice gets one email.
+
 **Reading a reply:**
-1. **Match it to the check-in.** A reply counts if its In-Reply-To or References header points at the check-in email. A reply with neither header is matched by its subject, and only if it arrived after the challenge was issued.
+1. **Match it to the check-in.** A reply counts only if its In-Reply-To or References header points at the check-in email. The subject alone is never enough, because anyone can copy it. A message from the holder's own address that has the subject but isn't a reply (a new email, say) is shown to the owner with the `verify` command to run, but no code is read from it.
 2. **Check the sender.** The reply must come from the holder's address. A reply that the receiving server marks as failing **DMARC**, so probably forged, is ignored.
-3. **Find the code.** Quoted text is set aside: lines starting with `>`, and everything after "On … wrote:" or similar markers. In what's left, the tool looks for a six-digit number written as `123456`, `123 456` or `123-456`. A run like `999-736-1416` counts as one ten-digit number, not a code.
+3. **Find the code.** Quoted text is set aside: lines starting with `>`, everything after "On … wrote:" or the same line in several other languages ("schrieb", "skrev", …), and everything after a forwarded or original-message separator or a quoted `From:` header block. Styles and scripts in HTML replies are dropped. In what's left, a code must be written exactly as `123456`, `123 456` or `123-456`, standing on its own: a run like `999-736-1416` counts as one ten-digit number, and a number with a letter, digit or symbol such as `#`, `/`, `:` or `%` attached (part of a set label, a date, a time, a colour or an amount) doesn't count. Numbers that appear in the check-in email itself never count either.
 4. **Never guess.** Only if exactly one code is found is it checked. That uses one of the three attempts, as in a check-in by phone. Anything unclear is reported for the owner to read, and **no attempt is used**. Every reply is remembered, so none is read twice.
 
 **Why the email channel doesn't need to be trusted.** The code can only be computed from the holder's share, so:
@@ -455,8 +466,9 @@ The code is checked against outside references, not only against itself:
 - **Recovery in a real browser.** A second browser test plays an heir. It:
   - loads a damaged kit;
   - tries a share from another set and a mistyped code;
-  - adds the missing share as a file;
+  - adds the missing share as a file, together with a file that holds none (which must still be reported);
   - checks that the damaged kit is refused;
+  - removes the added shares, types the missing share in again over several lines;
   - switches to the good kit and unlocks.
 
   The SHA-256 of the zip the page offers must equal that of the archive that was locked.
@@ -465,27 +477,44 @@ The code is checked against outside references, not only against itself:
   - an untouched pre-reshare copy still opens with old shares (the documented limit);
   - old pages fail check-ins and new ones pass;
   - new kits use the new lock key, and old shares can't reshare again;
-  - missing and `-kit` kits are handled;
-  - a damaged kit, another set's shares, too few shares or bad options leave every file byte-for-byte unchanged.
+  - missing and `-kit` kits are handled, and a second reshare re-wraps both a kit and its `-kit` copy again;
+  - a damaged kit, another set's shares, too few shares or bad options leave every file byte-for-byte unchanged;
+  - so does a rename failing halfway through the commit (simulated), and a read-only kit reshares with no backup left behind;
+  - an old copy of the ledger is refused by `lock`, `reshare` and `handover`, and `status` warns about it.
 - **Encrypted ledger:**
   - no label, check key or lock key appears in the file;
   - round trips, and saving again stays encrypted;
   - a missing, wrong or damaged key, and a tampered set label or ciphertext, each give their own error;
-  - a key-file typo check, and plain ledgers still loading and converting.
+  - a key-file typo check, and plain ledgers still loading and converting, but refused when a key is given and by `lock`.
 - **Email check-ins:**
   - sending refuses servers without TLS, untrusted certificates and header injection;
   - reading works with plain, multipart (quoted-printable) and base64 HTML replies;
-  - a table of reply texts checks the code extraction, including quoted challenges, two codes, and phone numbers;
+  - a table of reply texts checks the code extraction, including quoted challenges in several languages, two codes, phone numbers, set labels, dates, times, colours and HTML styles;
+  - the check-in email itself contains no code-like number, checked for 5,000 random set labels, versions, holders and challenges;
   - an end-to-end run covers a correct reply with the original quoted, an ambiguous reply (no attempt used), a DMARC-failing forgery and a reply from a stranger (both ignored), no reply read twice, and nothing re-sent to holders who are waiting;
+  - a second run covers an in-person check-in left alone, a failed send that changes nothing, a new email with the right subject (shown to the owner, never read), the same from a stranger (ignored), and a reply too large to read (reported, no attempt used);
+  - a server that stops answering times out, a lost connection after the message was accepted still counts as sent, and addresses can't inject headers;
   - the fake IMAP server refuses any write, and the tests confirm the client never tries one.
 - **Handover bundles:**
   - shares, pages and kits are copied byte for byte (kit files with the same name are kept apart);
   - recovery works from what two bundles contain;
   - a new kit is reported as missing until those holders get new bundles;
-  - stale shares from before a reshare, another set's shares, unknown holders and an existing output folder are refused, with nothing left behind;
-  - a missing kit is reported.
+  - stale shares from before a reshare (also an old page next to a current text file), another set's shares, unknown holders and an existing output folder are refused, with nothing left behind;
+  - a missing kit is reported, and a holder named twice gets one bundle.
+- **Files:** `lock` into a folder that is being locked leaves the kit out of itself; `split` leaves nothing behind when it can't write the key file where asked; `page` and `calendar` never overwrite a file; a mistyped code uses no attempt.
 - **Rebuilding a lost ledger:** from shares 1 and 3 of a 2-of-4 set, holders 2 and 4 then pass check-ins with their untouched pages. `combine` confirms the fingerprint, and a kit locked with the rebuilt ledger opens with the original shares. Another set's shares and an inconsistent extra share are refused.
 - **Recovery logic and names:** every combination of shares; mixed sets, epochs and duplicates; another set's kit. A table of portable and non-portable file names, and archive checks that reject such names on every system, not just the one running the tests.
+
+**Independent review.** Once the features were complete, the code was reviewed by three separate AI reviewers, one each for the cryptography, the files and command line, and the page and email. Each read the code fresh, without the author's reasoning. Every finding was checked against the code before being fixed. They included:
+- a kit copy named with `-kit` taking over the original's ledger record, so a second reshare would have skipped the original (high);
+- an old ledger backup, or a plain ledger swapped in for the encrypted one, being used to lock new kits;
+- a failed rename halfway through a reshare leaving kits and ledger on different versions;
+- set labels, dates and HTML styles in a reply being read as the code, and the subject alone being accepted as a match;
+- one oversized email stopping all replies being read, a mail server able to hang the tool, and a failed send replacing an open challenge;
+- an old page slipping into a handover bundle next to a current text file;
+- a test that failed intermittently (colliding Message-IDs) and a test check that could never fail.
+
+All are fixed, with tests for the ones that can be tested. This review is **not** a professional security audit, and the project is still a proof of concept.
 
 ## 9. Possible next steps
 

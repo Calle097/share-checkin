@@ -248,10 +248,13 @@ const recoveryHarness = `(() => {
     $("add-share-text").click();
     out.typoMessage = $("recovery-message").textContent;
 
-    setFiles($("share-files"), [new File([P.shareFile], "share-3.txt")]);
+    // A bad file chosen together with a good one: the bad one is still reported.
+    setFiles($("share-files"), [new File(["no share in here"], "junk.txt"), new File([P.shareFile], "share-3.txt")]);
     await until(() => $("share-status").textContent.includes("enough"));
     out.afterAddStatus = $("share-status").textContent;
+    out.mixedFilesMessage = $("recovery-message").textContent;
     out.shareList = $("share-list").textContent;
+    out.clearShown = !$("clear-shares").hidden;
 
     $("unlock").click();
     await until(finished);
@@ -262,6 +265,16 @@ const recoveryHarness = `(() => {
     await until(finished);
     out.forgedMessage = $("recovery-message").textContent;
     out.forgedShown = !$("recovery-result").hidden;
+
+    // Start over with only this page's share, then type share 3 from a
+    // printout, over several lines.
+    $("clear-shares").click();
+    out.afterClearStatus = $("share-status").textContent;
+    out.clearHiddenAfter = $("clear-shares").hidden;
+    $("share-text").value = P.shareTyped;
+    $("add-share-text").click();
+    out.typedStatus = $("share-status").textContent;
+    out.typedMessage = $("recovery-message").textContent;
 
     setFiles($("kit-file"), [new File([b64(P.kit)], "family.sckit")]);
     $("unlock").click();
@@ -348,20 +361,29 @@ func TestRecoveryInBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Share 3 as someone might type it from a printout: lower case, groups
+	// separated by spaces, six groups to a line.
+	groups := strings.Split(strings.ToLower(shares[2].Text()), "-")
+	var lines []string
+	for i := 0; i < len(groups); i += 6 {
+		lines = append(lines, strings.Join(groups[i:min(i+6, len(groups))], " "))
+	}
 	params, _ := json.Marshal(map[string]string{
 		"kit":           base64.StdEncoding.EncodeToString(kitBytes),
 		"damaged":       base64.StdEncoding.EncodeToString(damaged),
 		"forged":        base64.StdEncoding.EncodeToString(forged),
 		"otherSetShare": other[0].Text(),
 		"shareFile":     share.FormatFile(shares[2]),
+		"shareTyped":    strings.Join(lines, "\n"),
 	})
 	doc := generateOrSkip(t, shares[1], fmt.Sprintf(recoveryHarness, params))
 
 	var got struct {
 		InitialStatus, OtherSetMessage, TypoMessage, AfterAddStatus, ShareList string
 		DamagedMessage, FinalMessage, DownloadName, ZipSHA256, Exception       string
-		ForgedMessage                                                          string
-		UnlockDisabledWithOneShare, ForgedShown                                bool
+		ForgedMessage, MixedFilesMessage, AfterClearStatus                     string
+		TypedStatus, TypedMessage                                              string
+		UnlockDisabledWithOneShare, ForgedShown, ClearShown, ClearHiddenAfter  bool
 		Files                                                                  []string
 	}
 	runInBrowser(t, browser, doc, &got)
@@ -378,12 +400,21 @@ func TestRecoveryInBrowser(t *testing.T) {
 		{"share list", got.ShareList, "Share 3 of 3"},
 		{"damaged kit", got.DamagedMessage, "damaged"},
 		{"forged kit", got.ForgedMessage, "not made by the owner"},
+		{"bad file next to a good one", got.MixedFilesMessage, "junk.txt doesn't contain a share"},
+		{"after removing added shares", got.AfterClearStatus, "1 of the 2 shares needed"},
+		{"share typed over several lines", got.TypedStatus, "enough to unlock"},
 		{"download name", got.DownloadName, "set-" + shares[0].SetLabel() + "-files.zip"},
 	}
 	for _, c := range checks {
 		if !strings.Contains(c.got, c.want) {
 			t.Errorf("%s: %q does not contain %q", c.name, c.got, c.want)
 		}
+	}
+	if !got.ClearShown || !got.ClearHiddenAfter {
+		t.Errorf("the remove button: shown with added shares %v, hidden after removing %v", got.ClearShown, got.ClearHiddenAfter)
+	}
+	if got.TypedMessage != "" {
+		t.Errorf("adding the typed share showed %q", got.TypedMessage)
 	}
 	if !got.UnlockDisabledWithOneShare {
 		t.Error("unlock was enabled with only one share")

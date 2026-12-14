@@ -6,6 +6,7 @@ package mailtest
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -17,6 +18,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/mail"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,9 +89,18 @@ const (
 
 // SMTP is a fake SMTP server that accepts mail after AUTH PLAIN.
 type SMTP struct {
-	Addr     string
-	mu       sync.Mutex
-	messages [][]byte
+	Addr       string
+	mu         sync.Mutex
+	messages   [][]byte
+	dropOnQuit bool
+}
+
+// SetDropOnQuit makes the server hang up on QUIT instead of answering, as
+// some servers do after accepting a message.
+func (s *SMTP) SetDropOnQuit(drop bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dropOnQuit = drop
 }
 
 // StartSMTP starts a fake SMTP server accepting the given credentials.
@@ -193,7 +204,12 @@ func (s *SMTP) serve(conn net.Conn, tl TLS, user, pass string, mode SMTPMode) {
 			s.mu.Unlock()
 			write("250 queued")
 		case "QUIT":
-			write("221 bye")
+			s.mu.Lock()
+			drop := s.dropOnQuit
+			s.mu.Unlock()
+			if !drop {
+				write("221 bye")
+			}
 			return
 		default:
 			write("500 unknown command")
@@ -312,8 +328,27 @@ func (m *IMAP) serve(conn net.Conn, user, pass string) {
 				msg = m.messages[uid-1]
 			}
 			m.mu.Unlock()
+			if msg != nil && strings.Contains(up, "(INTERNALDATE)") {
+				// As if delivered when it was written: the Date header, so
+				// tests don't depend on the real clock.
+				received := time.Now()
+				if parsed, err := mail.ReadMessage(bytes.NewReader(msg)); err == nil {
+					if d, err := parsed.Header.Date(); err == nil {
+						received = d
+					}
+				}
+				write(fmt.Sprintf(`* %d FETCH (UID %d INTERNALDATE "%s")`, uid, uid, received.Format("_2-Jan-2006 15:04:05 -0700")))
+				msg = nil
+			}
 			if msg != nil {
-				write(fmt.Sprintf("* %d FETCH (UID %d BODY[] {%d}", uid, uid, len(msg)))
+				section := "BODY[]"
+				if strings.Contains(up, "[HEADER]") {
+					section = "BODY[HEADER]"
+					if i := bytes.Index(msg, []byte("\r\n\r\n")); i >= 0 {
+						msg = msg[:i+4]
+					}
+				}
+				write(fmt.Sprintf("* %d FETCH (UID %d %s {%d}", uid, uid, section, len(msg)))
 				conn.Write(msg)
 				write(")")
 			}

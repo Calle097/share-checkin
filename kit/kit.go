@@ -435,6 +435,7 @@ type reader struct {
 	digest  hash.Hash
 	verify  *mldsa.PublicKey
 	sig     []byte
+	copyTo  io.Writer // if set, receives every chunk exactly as read (used by re-wrapping)
 }
 
 func (r *reader) Read(p []byte) (int, error) {
@@ -469,6 +470,11 @@ func (r *reader) next() error {
 	default:
 		_, peekErr := r.src.Peek(1)
 		final = peekErr == io.EOF
+	}
+	if r.copyTo != nil {
+		if _, err := r.copyTo.Write(r.ct[:n]); err != nil {
+			return err
+		}
 	}
 	r.digest.Write(r.ct[:n]) // the signature covers the chunks as stored
 	plain, openErr := r.aead.Open(r.ct[:0], chunkNonce(r.counter, final), r.ct[:n], nil)

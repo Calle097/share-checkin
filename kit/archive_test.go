@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/sha256"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -104,6 +105,66 @@ func TestArchiveRoundTrip(t *testing.T) {
 	leftovers, _ := filepath.Glob(filepath.Join(filepath.Dir(out), ".*partial*"))
 	if len(leftovers) != 0 {
 		t.Errorf("temporary folders left behind: %v", leftovers)
+	}
+}
+
+// The kit being written must not end up inside itself when it is saved in a
+// folder that is being locked.
+func TestArchiveExclude(t *testing.T) {
+	root, files := makeTree(t)
+	partial := filepath.Join(root, "docs", ".kit.partial-123")
+	os.WriteFile(partial, nil, 0o600)
+	exclude := partial
+	if runtime.GOOS == "windows" {
+		exclude = strings.ToUpper(partial) // Windows ignores case in paths
+	}
+	var buf bytes.Buffer
+	sum, err := WriteArchive(&buf, []string{filepath.Join(root, "docs")}, ArchiveOptions{Exclude: []string{exclude}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 0
+	for name := range files {
+		if strings.HasPrefix(name, "docs/") {
+			want++
+		}
+	}
+	if sum.Files != want {
+		t.Errorf("archived %d files, want %d (the excluded file must be left out)", sum.Files, want)
+	}
+	if bytes.Contains(buf.Bytes(), []byte(".kit.partial-123")) {
+		t.Error("the excluded file is in the archive")
+	}
+}
+
+// Things that aren't regular files make locking fail, unless allowed.
+func TestArchiveRefusesSkippedItems(t *testing.T) {
+	root, _ := makeTree(t)
+	link := filepath.Join(root, "docs", "link")
+	if err := os.Symlink(filepath.Join(root, "photo.raw"), link); err != nil {
+		t.Skip("can't create a symbolic link here:", err)
+	}
+	if _, err := WriteArchive(io.Discard, []string{filepath.Join(root, "docs")}); err == nil || !strings.Contains(err.Error(), "not regular files") {
+		t.Fatalf("error = %v, want a refusal", err)
+	}
+	sum, err := WriteArchive(io.Discard, []string{filepath.Join(root, "docs")}, ArchiveOptions{AllowSkipped: true})
+	if err != nil || len(sum.Skipped) != 1 {
+		t.Fatalf("with AllowSkipped: %v, skipped %v", err, sum.Skipped)
+	}
+}
+
+func TestExtractWithTrailingSeparator(t *testing.T) {
+	root, _ := makeTree(t)
+	var buf bytes.Buffer
+	if _, err := WriteArchive(&buf, []string{filepath.Join(root, "photo.raw")}); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "restored") + string(filepath.Separator)
+	if _, err := ExtractArchive(buf.Bytes(), out, DefaultLimits); err != nil {
+		t.Fatalf("extracting into %q: %v", out, err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "photo.raw")); err != nil {
+		t.Error(err)
 	}
 }
 
