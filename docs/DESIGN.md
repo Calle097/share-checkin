@@ -1,0 +1,201 @@
+# share-checkin design
+
+> **Proof of concept.** This document describes an experiment. It has not been reviewed by a cryptographer, and the formats may change without notice.
+
+## 1. The problem
+
+Splitting a key with Shamir's secret sharing is a well-known way to back up something important without trusting any single person or place: the key is split into *n* shares, and any *k* of them rebuild it, while *k − 1* shares reveal nothing.
+
+The weak spot is time. A split meant to last for years quietly decays: people lose USB sticks, delete emails, replace phones and forget where the paper went. Today you find out when someone tries to recover, which is when it's too late. Existing tools either don't check on holders at all, tell you to redo the whole split every few years, or check through a company's servers (see [PRIOR-ART.md](PRIOR-ART.md)).
+
+**Goal:** let the owner confirm, every so often, that each holder still has a working share:
+
+- without a server or account,
+- without the holder ever sending their share,
+- without rebuilding the key,
+- in a way a non-technical holder can do in a minute.
+
+**Non-goals for this proof of concept:** encrypting real files, revoking or resharing, and the holder-facing HTML page. These are listed in section 9.
+
+## 2. Roles
+
+- **Owner:** creates the split and keeps the *ledger*, a record with one *check key* per holder.
+- **Holders:** each keep one share, which will later be a single offline HTML page; for now it is a text file.
+
+## 3. The secret
+
+The secret is always **256 random bits from `crypto/rand`**, never chosen by a person. In a full tool it would be the key that encrypts the real files.
+
+This matters for security: the check keys and the fingerprint (below) are one-way hashes. They are safe to store only because nobody can guess a random 256-bit value (see section 7.2).
+
+## 4. Shamir secret sharing
+
+- **Field:** GF(2^8) with the AES reduction polynomial x⁸ + x⁴ + x³ + x + 1 (0x11B), the field most implementations use.
+- **Splitting:** each byte of the secret gets its own polynomial of degree *k − 1*. Its constant term is that byte, and its other *k − 1* coefficients are uniformly random (including the highest; forcing it to be non-zero would bias the shares).
+- **Shares:** share *i* is the value of every polynomial at x = *i*, for *i* = 1 to *n*. x = 0 is never used, because f(0) is the secret.
+- **Combining:** Lagrange interpolation at x = 0.
+- **Constant time:** field multiplication and inversion have no branches or table lookups that depend on secret values. Inversion is a fixed chain computing a²⁵⁴.
+- **No integrity:** combining wrong or too few shares silently gives a wrong secret. The rebuilt secret is therefore always checked against the ledger's fingerprint.
+
+Limits: 2 ≤ *k* ≤ *n* ≤ 255.
+
+## 5. Share format
+
+### 5.1 Binary encoding (62 bytes)
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 2 | magic | ASCII `SC` |
+| 2 | 1 | version | `0x01` |
+| 3 | 16 | set ID | random; shared by all shares of one split |
+| 19 | 4 | epoch | big-endian; starts at 1 (a future reshare increases it) |
+| 23 | 1 | threshold *k* | |
+| 24 | 1 | total *n* | |
+| 25 | 1 | index *x* | 1 to *n* |
+| 26 | 32 | value | the share itself |
+| 58 | 4 | checksum | first 4 bytes of SHA-256 over bytes 0 to 57 |
+
+The checksum catches damage and typos (every single-bit flip and every one-character typo is rejected; this is tested). It is **not** a signature: someone who wants to forge a share can recompute it. Forged shares are caught only when the rebuilt secret fails to match the fingerprint.
+
+### 5.2 Text form
+
+`SC1-` followed by the base32 encoding (RFC 4648 alphabet `A–Z 2–7`, no padding) of the 62 bytes, in groups of five characters: 100 characters in 20 groups. Parsing ignores case, dashes and whitespace.
+
+The **set label** shown to people, such as `4981-3D06`, is the first 4 bytes of the set ID in hex. Owner and holder compare it at handover.
+
+## 6. The check-in protocol
+
+### 6.1 Check key
+
+For each share, the owner's ledger stores:
+
+```
+check key = HKDF-SHA256(
+    IKM  = the share's 62-byte encoding,
+    salt = set ID (16 bytes),
+    info = "share-checkin v1 check-key" || 0x00 || epoch (4 bytes, big-endian) || index (1 byte),
+    L    = 32 bytes)
+```
+
+The holder's side derives the same key from the share each time it answers. The key is never stored on the holder's side.
+
+### 6.2 Challenge
+
+A challenge is **9 uniformly random decimal digits** (from `crypto/rand`) followed by a **Luhn check digit**: 10 digits in all, shown like a phone number, `999-736-1416`. The check digit lets the holder's side reject a mistyped challenge before answering. Luhn catches every single-digit error and most swaps of neighbouring digits.
+
+Input is normalized by removing spaces, dashes and tabs, and must then be exactly 10 ASCII digits with a valid check digit.
+
+### 6.3 Answer
+
+```
+mac  = HMAC-SHA256(check key,
+         "share-checkin v1 response" || 0x00 || set ID (16) || epoch (4, big-endian) ||
+         index (1) || challenge (10 ASCII digits))
+code = RFC 4226 dynamic truncation of mac, modulo 10^6, as 6 zero-padded digits
+```
+
+Dynamic truncation (RFC 4226 §5.3): take the low 4 bits of the last byte as an offset, read 4 bytes from there, drop the top bit, and reduce modulo 10⁶. The code is shown in two groups, `674 623`.
+
+This is the same construction as the codes from an authenticator app (HOTP, RFC 4226), applied as a challenge-response, as in OCRA (RFC 6287). The only new part is that the key is derived from a Shamir share.
+
+### 6.4 Owner-side rules (the ledger)
+
+| Rule | Value | Why |
+|---|---|---|
+| Attempts per challenge | 3 | Wrong guesses are limited: 3 in a million chance per challenge. After 3 wrong codes the challenge is burned and the holder is marked **failed**. |
+| Challenge lifetime | 14 days | Old challenges don't linger. |
+| Reuse | never, per holder | An answer recorded once is useless later. |
+| New challenge | replaces any open one | Only one challenge per holder is valid at a time. |
+| Check-in interval | 365 days by default | Configurable per split. |
+| "Due soon" window | 30 days before due | |
+
+**Holder states:** `ok` (passed within the interval), `due soon`, `overdue`, `never checked`, `failed` (the latest check-in failed and hasn't been followed by a pass).
+
+**Health:** the split is *healthy* when at least *k* holders are `ok` or `due soon`, that is, when the shares known to work still add up to enough to rebuild the key. Otherwise the status says **AT RISK** and suggests check-ins, then a reshare.
+
+### 6.5 Secret fingerprint
+
+```
+fingerprint = HKDF-SHA256(IKM = secret, salt = set ID,
+                          info = "share-checkin v1 secret-fingerprint", L = 8 bytes)
+```
+
+Stored in the ledger so that `combine` can confirm a rebuilt key is the right one without storing the key.
+
+### 6.6 Calendar reminders
+
+`share-checkin calendar` writes an iCalendar file (RFC 5545) with one all-day event per holder on their next due date, so any calendar app can remind the owner. No background service is needed.
+
+## 7. Security analysis
+
+### 7.1 What a check-in proves
+
+It proves the holder can still compute the right answer from their share today.
+
+It does **not** prove that the share hasn't been copied, that the holder will cooperate in a recovery, or that nobody else has it too. (Strictly, it proves possession of the check key, which only the share produces. Someone who kept only the check key would also pass, but that is no easier than keeping the share.)
+
+### 7.2 If the ledger is stolen
+
+The thief gets the holder list, their labels, and the check keys.
+
+- **They can fake passing check-ins** for those holders. The owner would then believe a share is fine when it may not be. This is the main reason to keep the ledger private, and to encrypt it in a later version.
+- **They cannot recover any share.** With *k − 2* or fewer other shares, the target share is uniformly random, and a one-way hash of it reveals nothing.
+- **With *k − 1* shares,** the remaining share is fixed by the secret, so the check key (and the fingerprint) become a way to test guesses at the secret. That is infeasible because the secret is 256 random bits: 2²⁵⁶ guesses, or about 2¹²⁸ for a quantum computer using Grover's algorithm. **This is why the secret must never be a password or other guessable value.**
+
+### 7.3 Guessing and replay
+
+- **Guessing the code:** 1 in a million per try, 3 tries per challenge. RFC 4226 sets 6 digits as the minimum, and NIST SP 800-63B-4 accepts 6-digit codes when attempts are limited.
+- **Replay:** challenges are random (10⁹ possibilities), single-use and short-lived. An attacker who tricks a holder into answering their own challenges can't predict the one the owner will use.
+- **Eavesdropping:** a recorded challenge and answer reveals at most about 20 bits about a 256-bit check key, and nothing about the share.
+
+### 7.4 Post-quantum
+
+Only SHA-256, HMAC-SHA256 and HKDF-SHA256 are used, plus Shamir sharing, which is information-theoretically secure. Nothing relies on the public-key maths that quantum computers are expected to break.
+
+### 7.5 Phishing: the main risk
+
+Real scams already send fake "verify your recovery phrase" letters and emails. A check-in teaches holders to open their share page and type something in on request, which a scammer posing as the owner could exploit by sending a fake page that steals the share. Studies of code-forwarding scams found that clear wording reduces their success a lot.
+
+The design's defences:
+
+1. **Holders only ever read back a 6-digit code.** Neither the page nor the owner ever asks for the share itself.
+2. **A fixed warning** on every share and page: *"Nobody, including the person who gave it to you, will ever ask you to send this share, type it into a website, or photograph it. During a check-in you only read back a 6-digit code."*
+3. **Digits only.** Check-in messages contain a number and nothing else: no links and no files. The tool's message template says to ignore any check-in that includes either.
+4. **Pages are handed over in person,** never sent by email or link. Owner and holder compare the set label at handover. (Not enforceable by software; it's a rule the tool states.)
+5. **A check-in never approves a recovery.** Recovery must always involve a separate confirmation of who is asking, in person or by calling back.
+
+**Residual risk:** a holder who is persuaded to open a fake page sent by a scammer. Only the habits above protect against that.
+
+### 7.6 Implementation limits
+
+- **Memory:** Go can't reliably wipe secrets from memory, and on Windows the page file and hibernation file add risk. Buffers are cleared where practical (`clear`), as a best effort only.
+- **Files:** in this proof of concept, the ledger and the share files are plain files.
+
+## 8. Testing
+
+The code is checked against outside references, not only against itself:
+
+- GF(2^8) multiplication against FIPS-197 known answers, plus an exhaustive comparison of all 65,536 products with a separately written reference implementation. Inversion is checked for every non-zero element.
+- Shamir: a vector worked out by hand; every subset of shares for every *k*-of-*n* up to 6; 255-of-255; a chi-square test that fewer than *k* shares are uniformly distributed whatever the secret.
+- Share format: every single-bit flip and every one-character typo is rejected.
+- Truncation against the RFC 4226 test values; a hand-written HKDF against RFC 5869 test case 1, which then recomputes the check key and answer from this document.
+- Ledger rules, the command-line flow end to end, and fuzzing of splitting, combining and share parsing.
+
+## 9. Not built yet
+
+1. **Holder page:** one offline HTML file per holder, with the share embedded and the check-in computed with the browser's built-in Web Crypto API. It will be a deliberately independent JavaScript implementation, which must match the Go code on shared test vectors. A strict Content-Security-Policy will allow no network access. It will show the fixed warning and the set label, and accept only a challenge.
+2. **Real files:** encrypt files with the split key and recover them from the page.
+3. **Revoking and resharing:** a new random key for a new epoch, new shares, and old shares retired. Stored files' keys are re-wrapped, not re-encrypted. Old copies made before a reshare still open with old shares, and the tool must say so.
+4. **Encrypted ledger.**
+5. **Email automation (optional):** the tool sends challenge emails and reads replies by itself (SMTP is in Go's standard library; IMAP is not). Points to design:
+   - Your email account and its login become part of the setup.
+   - Replies are parsed for a 6-digit code only.
+   - Automation must not weaken the "digits only, no links" habit.
+   - An alternative is a "mailbox" relay that only passes challenges and codes, holds no secrets, and can disappear without losing anything.
+6. **Offering the check-in to ReMemory,** an existing open-source tool that already covers the rest of the emergency-kit idea.
+
+## 10. Open questions
+
+- What check-in interval works for families: yearly, or every six months?
+- Should a check-in also confirm that the holder knows *where* their page is (a recovery rehearsal), and how would that be recorded?
+- How should the tool handle a holder who has died or can't be reached? That is a reshare, but the user experience needs thought.

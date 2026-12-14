@@ -1,0 +1,9 @@
+# Built binaries
+/share-checkin
+/share-checkin.exe
+
+# Local demo runs (they contain real share files)
+/demo/
+
+# Calendar exports
+*.ics

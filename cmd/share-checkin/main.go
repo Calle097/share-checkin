@@ -1,0 +1,458 @@
+// Command share-checkin splits a random key between holders and runs
+// check-ins that confirm each holder still has a working share.
+//
+// This is a proof of concept. It is not audited; do not use it for real
+// secrets.
+package main
+
+import (
+	"crypto/rand"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"share-checkin/checkin"
+	"share-checkin/ledger"
+	"share-checkin/shamir"
+	"share-checkin/share"
+)
+
+const banner = "share-checkin: PROOF OF CONCEPT. Not audited. Do not use it for real secrets."
+
+// now is replaceable in tests.
+var now = time.Now
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		usage(stderr)
+		return 2
+	}
+	commands := map[string]func([]string, io.Writer, io.Writer) error{
+		"split":     cmdSplit,
+		"combine":   cmdCombine,
+		"answer":    cmdAnswer,
+		"challenge": cmdChallenge,
+		"verify":    cmdVerify,
+		"status":    cmdStatus,
+		"calendar":  cmdCalendar,
+	}
+	name := args[0]
+	if name == "help" || name == "-h" || name == "--help" {
+		usage(stdout)
+		return 0
+	}
+	cmd, ok := commands[name]
+	if !ok {
+		fmt.Fprintf(stderr, "unknown command %q\n\n", name)
+		usage(stderr)
+		return 2
+	}
+	if err := cmd(args[1:], stdout, stderr); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	return 0
+}
+
+func usage(w io.Writer) {
+	fmt.Fprintln(w, banner)
+	fmt.Fprint(w, `
+Usage: share-checkin <command> [flags]
+
+Owner commands:
+  split      Split a new random key into shares and create the ledger
+  challenge  Start a check-in with a holder
+  verify     Check the code a holder read back
+  status     Show who has checked in recently
+  calendar   Export check-in reminders as a calendar file (.ics)
+  combine    Rebuild the key from shares and confirm it against the ledger
+
+Holder command (what the holder's page will do):
+  answer     Turn a challenge into a check-in code, using your share
+
+Run "share-checkin <command> -h" for a command's flags.
+`)
+}
+
+func newFlags(name string, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	return fs
+}
+
+func requireFlag(fs *flag.FlagSet, name, value string) error {
+	if value == "" {
+		return fmt.Errorf("%s: the -%s flag is required", fs.Name(), name)
+	}
+	return nil
+}
+
+func cmdSplit(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("split", stderr)
+	k := fs.Int("k", 2, "how many shares are needed to rebuild the key")
+	n := fs.Int("n", 3, "how many shares to make (one per holder)")
+	labels := fs.String("labels", "", `holder labels, comma-separated (default "Holder 1,Holder 2,...")`)
+	interval := fs.Int("interval", ledger.DefaultIntervalDays, "days between check-ins")
+	out := fs.String("out", "", "new folder for the ledger and the shares (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "out", *out); err != nil {
+		return err
+	}
+	if *k < 2 || *n < *k || *n > 255 {
+		return fmt.Errorf("need 2 <= k <= n <= 255 (got k=%d, n=%d)", *k, *n)
+	}
+	var labelList []string
+	if *labels != "" {
+		for l := range strings.SplitSeq(*labels, ",") {
+			labelList = append(labelList, strings.TrimSpace(l))
+		}
+		if len(labelList) != *n {
+			return fmt.Errorf("%d labels given for %d holders", len(labelList), *n)
+		}
+	}
+	if _, err := os.Stat(*out); err == nil {
+		return fmt.Errorf("%s already exists; choose a new folder so nothing is overwritten", *out)
+	}
+	sharesDir := filepath.Join(*out, "shares")
+	if err := os.MkdirAll(sharesDir, 0o700); err != nil {
+		return err
+	}
+
+	secret := make([]byte, share.ValueSize)
+	defer clear(secret)
+	rand.Read(secret) // never fails since Go 1.24
+	var setID [share.SetIDSize]byte
+	rand.Read(setID[:])
+
+	parts, err := shamir.Split(secret, *n, *k)
+	if err != nil {
+		return err
+	}
+	keys := make([]checkin.Key, len(parts))
+	for i, p := range parts {
+		s := share.Share{SetID: setID, Epoch: 1, Threshold: byte(*k), Total: byte(*n), Index: p.X}
+		copy(s.Value[:], p.Y)
+		clear(p.Y)
+		if keys[i], err = checkin.DeriveKey(s); err != nil {
+			return err
+		}
+		path := filepath.Join(sharesDir, fmt.Sprintf("share-%d.txt", p.X))
+		if err := os.WriteFile(path, []byte(share.FormatFile(s)), 0o600); err != nil {
+			return err
+		}
+	}
+	fp, err := checkin.SecretFingerprint(secret, setID)
+	if err != nil {
+		return err
+	}
+	l, err := ledger.New(setID, 1, *k, keys, labelList, fp, *interval, now())
+	if err != nil {
+		return err
+	}
+	ledgerPath := filepath.Join(*out, "ledger.json")
+	if err := l.Save(ledgerPath); err != nil {
+		return err
+	}
+
+	fmt.Fprintln(stdout, banner)
+	fmt.Fprintf(stdout, "\nCreated set %s: %d shares, any %d rebuild the key.\n", l.SetLabel(), *n, *k)
+	fmt.Fprintf(stdout, "  Ledger (you keep this):    %s\n", ledgerPath)
+	fmt.Fprintf(stdout, "  Shares (hand these out):   %s\n", sharesDir)
+	fmt.Fprintf(stdout, `
+Next steps:
+  1. Give each holder their share in person, and compare the set label (%s).
+  2. Do a first check-in with each holder right away, to prove their share works:
+       share-checkin challenge -ledger %s -holder 1
+  3. Delete the shares folder from this computer once they are handed out.
+     Keeping all the shares in one place defeats the point of splitting.
+`, l.SetLabel(), ledgerPath)
+	return nil
+}
+
+func readShare(path string) (share.Share, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return share.Share{}, err
+	}
+	s, err := share.ParseFile(string(data))
+	if err != nil {
+		return share.Share{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return s, nil
+}
+
+func cmdCombine(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("combine", stderr)
+	ledgerPath := fs.String("ledger", "", "ledger to confirm the rebuilt key against (optional)")
+	show := fs.Bool("show-key", false, "print the rebuilt key (for testing only)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	files := fs.Args()
+	if len(files) < 2 {
+		return errors.New("combine: give at least two share files")
+	}
+	var shares []share.Share
+	for _, f := range files {
+		s, err := readShare(f)
+		if err != nil {
+			return err
+		}
+		if len(shares) > 0 && (s.SetID != shares[0].SetID || s.Epoch != shares[0].Epoch) {
+			return fmt.Errorf("%s belongs to a different set or epoch", f)
+		}
+		shares = append(shares, s)
+	}
+	if k := int(shares[0].Threshold); len(shares) < k {
+		return fmt.Errorf("this set needs %d shares; only %d given", k, len(shares))
+	}
+	parts := make([]shamir.Share, len(shares))
+	for i := range shares {
+		parts[i] = shamir.Share{X: shares[i].Index, Y: shares[i].Value[:]}
+	}
+	secret, err := shamir.Combine(parts)
+	if err != nil {
+		return err
+	}
+	defer clear(secret)
+
+	fmt.Fprintln(stdout, banner)
+	if *ledgerPath != "" {
+		l, err := ledger.Load(*ledgerPath)
+		if err != nil {
+			return err
+		}
+		if l.SetLabel() != shares[0].SetLabel() {
+			return fmt.Errorf("the shares are from set %s, the ledger is for set %s", shares[0].SetLabel(), l.SetLabel())
+		}
+		ok, err := l.MatchesSecret(secret)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("the rebuilt key does NOT match the ledger's fingerprint: a share is wrong or damaged")
+		}
+		fmt.Fprintf(stdout, "\nRebuilt the key from %d shares. It matches the ledger's fingerprint.\n", len(shares))
+	} else {
+		fp, err := checkin.SecretFingerprint(secret, shares[0].SetID)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "\nRebuilt a key from %d shares. Fingerprint: %x\n", len(shares), fp)
+		fmt.Fprintln(stdout, "Give -ledger to confirm it is the right key.")
+	}
+	if *show {
+		fmt.Fprintf(stdout, "Key: %x\n", secret)
+	}
+	return nil
+}
+
+func cmdAnswer(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("answer", stderr)
+	sharePath := fs.String("share", "", "your share file (required)")
+	challenge := fs.String("challenge", "", "the number you were given, like 123-456-7897 (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "share", *sharePath); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "challenge", *challenge); err != nil {
+		return err
+	}
+	s, err := readShare(*sharePath)
+	if err != nil {
+		return err
+	}
+	code, err := checkin.Answer(s, *challenge)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, banner)
+	fmt.Fprintf(stdout, "\nCheck-in code: %s\n", checkin.FormatResponse(code))
+	fmt.Fprintln(stdout, "\nRead this code back to the person who started the check-in.")
+	fmt.Fprintln(stdout, "Never send your share itself, and ignore check-ins that come with a link or a file.")
+	return nil
+}
+
+func loadLedgerAndHolder(fs *flag.FlagSet, ledgerPath string, holder int) (*ledger.Ledger, *ledger.Holder, error) {
+	if err := requireFlag(fs, "ledger", ledgerPath); err != nil {
+		return nil, nil, err
+	}
+	if holder == 0 {
+		return nil, nil, fmt.Errorf("%s: the -holder flag is required", fs.Name())
+	}
+	l, err := ledger.Load(ledgerPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	h, err := l.Holder(holder)
+	if err != nil {
+		return nil, nil, err
+	}
+	return l, h, nil
+}
+
+func cmdChallenge(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("challenge", stderr)
+	ledgerPath := fs.String("ledger", "", "your ledger file (required)")
+	holder := fs.Int("holder", 0, "holder number (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	l, h, err := loadLedgerAndHolder(fs, *ledgerPath, *holder)
+	if err != nil {
+		return err
+	}
+	c, err := l.IssueChallenge(*holder, now())
+	if err != nil {
+		return err
+	}
+	if err := l.Save(*ledgerPath); err != nil {
+		return err
+	}
+	pretty := checkin.FormatChallenge(c)
+	fmt.Fprintln(stdout, banner)
+	fmt.Fprintf(stdout, "\nChallenge for %s (share %d): %s\n", h.Label, h.Index, pretty)
+	fmt.Fprintf(stdout, "It works once, allows %d tries, and expires in %d days.\n",
+		ledger.MaxAttempts, int(ledger.ChallengeLifetime.Hours()/24))
+	fmt.Fprintf(stdout, `
+Message you can send by phone, text or email:
+
+  Hi, it's time for our share check-in (set %s). Open your share page
+  (the one I gave you in person), type in this number: %s
+  and send me back the 6-digit code it shows. Never send the share itself,
+  and ignore any check-in message that includes a link or a file.
+
+When they reply:
+  share-checkin verify -ledger %s -holder %d -code <their code>
+`, l.SetLabel(), pretty, *ledgerPath, h.Index)
+	return nil
+}
+
+func cmdVerify(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("verify", stderr)
+	ledgerPath := fs.String("ledger", "", "your ledger file (required)")
+	holder := fs.Int("holder", 0, "holder number (required)")
+	code := fs.String("code", "", "the 6-digit code the holder read back (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "code", *code); err != nil {
+		return err
+	}
+	l, h, err := loadLedgerAndHolder(fs, *ledgerPath, *holder)
+	if err != nil {
+		return err
+	}
+	res, err := l.Verify(*holder, *code, now())
+	// Save even after a wrong code or an expiry, so attempts are counted.
+	if err == nil || errors.Is(err, ledger.ErrExpired) {
+		if saveErr := l.Save(*ledgerPath); saveErr != nil {
+			return saveErr
+		}
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, banner)
+	switch res.Outcome {
+	case ledger.Verified:
+		fmt.Fprintf(stdout, "\nPassed: %s still has a working share.\n", h.Label)
+	case ledger.WrongCode:
+		fmt.Fprintf(stdout, "\nWrong code. %d tries left. Ask them to check the number they typed.\n", res.AttemptsLeft)
+	case ledger.Failed:
+		fmt.Fprintf(stdout, "\nFailed: %s could not answer in %d tries.\n", h.Label, ledger.MaxAttempts)
+		fmt.Fprintln(stdout, "Their share may be lost or damaged. Talk to them; if it is gone, reshare")
+		fmt.Fprintln(stdout, "(resharing is not built yet in this proof of concept).")
+	}
+	return nil
+}
+
+func cmdStatus(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("status", stderr)
+	ledgerPath := fs.String("ledger", "", "your ledger file (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "ledger", *ledgerPath); err != nil {
+		return err
+	}
+	l, err := ledger.Load(*ledgerPath)
+	if err != nil {
+		return err
+	}
+	t := now()
+	r := l.Status(t)
+	fmt.Fprintln(stdout, banner)
+	fmt.Fprintf(stdout, "\nSet %s, epoch %d: any %d of %d shares rebuild the key. Check-in every %d days.\n\n",
+		l.SetLabel(), l.Epoch, r.Threshold, r.Total, l.IntervalDays)
+
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "#\tHOLDER\tSTATE\tLAST PASSED\tNEXT DUE")
+	for _, h := range r.Holders {
+		last := "-"
+		if h.LastVerified != nil {
+			last = h.LastVerified.Local().Format("2006-01-02")
+		}
+		due := h.NextDue.Local().Format("2006-01-02")
+		if !h.NextDue.After(t) {
+			due = "now"
+		}
+		state := string(h.State)
+		if h.Pending {
+			state += " (challenge open)"
+		}
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\n", h.Index, h.Label, state, last, due)
+	}
+	tw.Flush()
+
+	fmt.Fprintf(stdout, "\n%d of %d holders passed a check-in within the last %d days (%d needed): ",
+		r.Current, r.Total, l.IntervalDays, r.Threshold)
+	if r.Healthy() {
+		fmt.Fprintln(stdout, "OK.")
+	} else {
+		fmt.Fprintln(stdout, "AT RISK.")
+		fmt.Fprintln(stdout, "Run check-ins now. If too few holders can pass, reshare before more shares are lost.")
+	}
+	return nil
+}
+
+func cmdCalendar(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("calendar", stderr)
+	ledgerPath := fs.String("ledger", "", "your ledger file (required)")
+	out := fs.String("out", "", "calendar file to write, such as checkins.ics (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "ledger", *ledgerPath); err != nil {
+		return err
+	}
+	if err := requireFlag(fs, "out", *out); err != nil {
+		return err
+	}
+	l, err := ledger.Load(*ledgerPath)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(*out, []byte(l.Calendar(now())), 0o644); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Wrote %d check-in reminders to %s. Open it to add them to your calendar.\n", l.Total, *out)
+	return nil
+}
