@@ -7,22 +7,26 @@ import (
 	"crypto/cipher"
 	"crypto/hkdf"
 	"crypto/hpke"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 
 	"share-checkin/share"
 )
 
-// Kit file layout (all integers big-endian):
+// Kit file layout, version 2 (all integers big-endian):
 //
 //	"SCKIT" | version (1) | set ID (16) | epoch (4) |
 //	KEM ID (2) | KDF ID (2) | AEAD ID (2) | chunk size (4) | salt (16) |
 //	enc length (2) | enc |
 //	wrapped key length (2) | wrapped key |
+//	signature algorithm (2) | signature length (2) | signature |
 //	chunks...
 //
 // The data key is sealed with HPKE (info "share-checkin v1 kit") using every
@@ -31,9 +35,13 @@ import (
 // HKDF-SHA256(data key, salt, "share-checkin v1 payload"). Chunks are
 // AES-256-GCM with the nonce = 11-byte chunk counter || final flag (1 on the
 // last chunk, 0 otherwise), as in the STREAM construction.
+//
+// The signature is ML-DSA-65 (context "share-checkin v1 kit") over
+// SHA-512("share-checkin v1 kit-digest" || every header byte before the
+// signature || every chunk as stored). See sign.go for the keys.
 const (
 	magic        = "SCKIT"
-	Version      = 1
+	Version      = 2
 	ChunkSize    = 64 * 1024
 	hpkeInfo     = "share-checkin v1 kit"
 	payloadLabel = "share-checkin v1 payload"
@@ -63,10 +71,31 @@ type Header struct {
 	Epoch uint32
 }
 
-// NewWriter writes a kit header for the given lock key to w and returns a
-// writer that encrypts everything written to it. Close must be called to
-// write the final chunk; it does not close w.
-func NewWriter(w io.Writer, lockKey []byte, h Header) (io.WriteCloser, error) {
+// Writer encrypts and signs a kit. The signature belongs in the header,
+// which is written first with a placeholder, but it is only known after
+// Close. Put it in place with WriteSignatureAt (for a file), or use Seal
+// for data held in memory.
+type Writer struct {
+	dst       io.Writer
+	aead      cipher.AEAD
+	counter   uint64
+	buf       []byte
+	closed    bool
+	err       error
+	digest    hash.Hash
+	signer    *mldsa.PrivateKey
+	sig       []byte
+	sigOffset int64
+}
+
+// NewWriter writes a kit header for the given lock key to w, with room for
+// the signature, and returns a writer that encrypts everything written to
+// it. Close must be called to write the final chunk and sign; it does not
+// close w.
+func NewWriter(w io.Writer, lockKey []byte, h Header, signer *mldsa.PrivateKey) (*Writer, error) {
+	if signer == nil {
+		return nil, errors.New("kit: a signing key is required")
+	}
 	pk, err := ParseLockKey(lockKey)
 	if err != nil {
 		return nil, err
@@ -86,16 +115,22 @@ func NewWriter(w io.Writer, lockKey []byte, h Header) (io.WriteCloser, error) {
 	if err != nil {
 		return nil, fmt.Errorf("kit: %w", err)
 	}
-	hdr := binary.BigEndian.AppendUint16(prefix, uint16(len(wrapped)))
-	hdr = append(hdr, wrapped...)
-	if _, err := w.Write(hdr); err != nil {
+	signed := signedHeader(prefix, wrapped)
+	if _, err := w.Write(append(bytes.Clone(signed), make([]byte, SignatureSize)...)); err != nil {
 		return nil, err
 	}
 	g, err := payloadCipher(dataKey, salt)
 	if err != nil {
 		return nil, err
 	}
-	return &writer{dst: w, aead: g, buf: make([]byte, 0, ChunkSize+1)}, nil
+	return &Writer{
+		dst:       w,
+		aead:      g,
+		buf:       make([]byte, 0, ChunkSize+1),
+		digest:    newDigest(signed),
+		signer:    signer,
+		sigOffset: int64(len(signed)),
+	}, nil
 }
 
 func headerPrefix(h Header, salt, enc []byte) []byte {
@@ -110,6 +145,23 @@ func headerPrefix(h Header, salt, enc []byte) []byte {
 	b = append(b, salt...)
 	b = binary.BigEndian.AppendUint16(b, uint16(len(enc)))
 	return append(b, enc...)
+}
+
+// signedHeader is every header byte before the signature itself.
+func signedHeader(prefix, wrapped []byte) []byte {
+	b := bytes.Clone(prefix)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(wrapped)))
+	b = append(b, wrapped...)
+	b = binary.BigEndian.AppendUint16(b, sigAlgMLDSA65)
+	return binary.BigEndian.AppendUint16(b, uint16(SignatureSize))
+}
+
+// newDigest starts the hash that the signature covers.
+func newDigest(signed []byte) hash.Hash {
+	d := sha512.New()
+	d.Write([]byte(signDigest))
+	d.Write(signed)
+	return d
 }
 
 func payloadCipher(dataKey, salt []byte) (cipher.AEAD, error) {
@@ -134,16 +186,7 @@ func chunkNonce(counter uint64, final bool) []byte {
 	return n
 }
 
-type writer struct {
-	dst     io.Writer
-	aead    cipher.AEAD
-	counter uint64
-	buf     []byte
-	closed  bool
-	err     error
-}
-
-func (w *writer) Write(p []byte) (int, error) {
+func (w *Writer) Write(p []byte) (int, error) {
 	if w.closed {
 		return 0, errors.New("kit: write after close")
 	}
@@ -168,13 +211,14 @@ func (w *writer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (w *writer) seal(chunk []byte, final bool) error {
+func (w *Writer) seal(chunk []byte, final bool) error {
 	if w.counter >= maxChunks {
 		w.err = errors.New("kit: too much data")
 		return w.err
 	}
 	ct := w.aead.Seal(nil, chunkNonce(w.counter, final), chunk, nil)
 	w.counter++
+	w.digest.Write(ct)
 	if _, err := w.dst.Write(ct); err != nil {
 		w.err = err
 		return err
@@ -182,10 +226,11 @@ func (w *writer) seal(chunk []byte, final bool) error {
 	return nil
 }
 
-// Close writes the final chunk. It does not close the underlying writer.
-func (w *writer) Close() error {
+// Close writes the final chunk and signs the kit. It does not close the
+// underlying writer.
+func (w *Writer) Close() error {
 	if w.closed {
-		return nil
+		return w.err
 	}
 	w.closed = true
 	if w.err != nil {
@@ -193,17 +238,53 @@ func (w *writer) Close() error {
 	}
 	err := w.seal(w.buf, true)
 	clear(w.buf)
+	if err != nil {
+		return err
+	}
+	if w.sig, err = w.signer.Sign(nil, w.digest.Sum(nil), signOptions()); err != nil {
+		w.err = fmt.Errorf("kit: signing: %w", err)
+	}
+	return w.err
+}
+
+// WriteSignatureAt writes the signature into its place in the header of a
+// kit file written through this Writer. Call it after Close.
+func (w *Writer) WriteSignatureAt(f io.WriterAt) error {
+	if w.sig == nil {
+		return errors.New("kit: the kit is not finished; call Close first")
+	}
+	_, err := f.WriteAt(w.sig, w.sigOffset)
 	return err
+}
+
+// Seal locks data held in memory into a complete, signed kit.
+func Seal(data, lockKey []byte, h Header, signer *mldsa.PrivateKey) ([]byte, error) {
+	var buf bytes.Buffer
+	w, err := NewWriter(&buf, lockKey, h, signer)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := w.Write(data); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	b := buf.Bytes()
+	copy(b[w.sigOffset:], w.sig)
+	return b, nil
 }
 
 // Locked is a parsed kit whose contents are still encrypted.
 type Locked struct {
-	Header  Header
-	prefix  []byte
-	enc     []byte
-	wrapped []byte
-	salt    []byte
-	body    *bufio.Reader
+	Header    Header
+	prefix    []byte
+	enc       []byte
+	wrapped   []byte
+	salt      []byte
+	signed    []byte
+	signature []byte
+	body      *bufio.Reader
 }
 
 // Parse reads a kit's header from r. The contents stay unread until Unlock.
@@ -217,8 +298,11 @@ func Parse(r io.Reader) (*Locked, error) {
 		return nil, fmt.Errorf("%w: not a share-checkin kit", ErrFormat)
 	}
 	off := len(magic)
-	if fixed[off] != Version {
-		return nil, fmt.Errorf("%w: unsupported version %d", ErrFormat, fixed[off])
+	switch v := fixed[off]; {
+	case v == 1:
+		return nil, fmt.Errorf("%w: made by an earlier version of this proof of concept (unsigned); lock its files again", ErrFormat)
+	case v != Version:
+		return nil, fmt.Errorf("%w: unsupported version %d", ErrFormat, v)
 	}
 	off++
 	var l Locked
@@ -259,6 +343,19 @@ func Parse(r io.Reader) (*Locked, error) {
 	if _, err := io.ReadFull(br, l.wrapped); err != nil {
 		return nil, fmt.Errorf("%w: truncated header", ErrFormat)
 	}
+
+	var sf [4]byte
+	if _, err := io.ReadFull(br, sf[:]); err != nil {
+		return nil, fmt.Errorf("%w: truncated header", ErrFormat)
+	}
+	if alg, n := binary.BigEndian.Uint16(sf[:]), int(binary.BigEndian.Uint16(sf[2:])); alg != sigAlgMLDSA65 || n != SignatureSize {
+		return nil, fmt.Errorf("%w: unsupported signature", ErrFormat)
+	}
+	l.signature = make([]byte, SignatureSize)
+	if _, err := io.ReadFull(br, l.signature); err != nil {
+		return nil, fmt.Errorf("%w: truncated header", ErrFormat)
+	}
+	l.signed = signedHeader(l.prefix, l.wrapped)
 	l.body = br
 	return &l, nil
 }
@@ -269,9 +366,9 @@ func (l *Locked) ID() string {
 	return fmt.Sprintf("%x", l.salt[:8])
 }
 
-// headerLen is the length of the kit's header in bytes.
+// headerLen is the length of the kit's header in bytes, signature included.
 func (l *Locked) headerLen() int64 {
-	return int64(len(l.prefix) + 2 + len(l.wrapped))
+	return int64(len(l.signed) + len(l.signature))
 }
 
 // dataKey opens the sealed data key with the unlock key.
@@ -288,24 +385,43 @@ func (l *Locked) dataKey(key hpke.PrivateKey) ([]byte, error) {
 }
 
 // Unlock opens the kit with the unlock key and returns a reader for the
-// contents. The reader returns ErrDamaged if anything fails to verify, so
-// callers must read to the end before trusting what they read.
-func (l *Locked) Unlock(key hpke.PrivateKey) (io.Reader, error) {
+// contents, checking the signature with the verification key. The reader
+// returns ErrDamaged or ErrBadSignature if anything fails to verify, and
+// the signature can only be checked at the very end, so callers must read
+// to the end before trusting anything they read.
+func (l *Locked) Unlock(key hpke.PrivateKey, verify *mldsa.PublicKey) (io.Reader, error) {
 	if l.body == nil {
 		return nil, errors.New("kit: already unlocked")
+	}
+	if verify == nil {
+		return nil, errors.New("kit: a verification key is required")
 	}
 	dataKey, err := l.dataKey(key)
 	if err != nil {
 		return nil, err
 	}
 	defer clear(dataKey)
+	r, err := l.contents(dataKey, verify)
+	if err != nil {
+		return nil, err
+	}
+	l.body = nil
+	return r, nil
+}
+
+func (l *Locked) contents(dataKey []byte, verify *mldsa.PublicKey) (*reader, error) {
 	g, err := payloadCipher(dataKey, l.salt)
 	if err != nil {
 		return nil, err
 	}
-	r := &reader{src: l.body, aead: g, ct: make([]byte, ChunkSize+gcmOverhead)}
-	l.body = nil
-	return r, nil
+	return &reader{
+		src:    l.body,
+		aead:   g,
+		ct:     make([]byte, ChunkSize+gcmOverhead),
+		digest: newDigest(l.signed),
+		verify: verify,
+		sig:    l.signature,
+	}, nil
 }
 
 type reader struct {
@@ -316,6 +432,9 @@ type reader struct {
 	plain   []byte
 	done    bool
 	err     error
+	digest  hash.Hash
+	verify  *mldsa.PublicKey
+	sig     []byte
 }
 
 func (r *reader) Read(p []byte) (int, error) {
@@ -351,12 +470,18 @@ func (r *reader) next() error {
 		_, peekErr := r.src.Peek(1)
 		final = peekErr == io.EOF
 	}
+	r.digest.Write(r.ct[:n]) // the signature covers the chunks as stored
 	plain, openErr := r.aead.Open(r.ct[:0], chunkNonce(r.counter, final), r.ct[:n], nil)
 	if openErr != nil {
 		return ErrDamaged
 	}
 	if final && len(plain) == 0 && r.counter > 0 {
 		return ErrDamaged // the writer never ends with an empty chunk
+	}
+	if final {
+		if mldsa.Verify(r.verify, r.digest.Sum(nil), r.sig, signOptions()) != nil {
+			return ErrBadSignature
+		}
 	}
 	r.counter++
 	r.plain = plain

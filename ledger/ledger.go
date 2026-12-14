@@ -24,8 +24,9 @@ import (
 const (
 	// FormatName identifies ledger files.
 	FormatName = "share-checkin-ledger"
-	// FormatVersion is the ledger file version. Version 2 added the lock key.
-	FormatVersion = 2
+	// FormatVersion is the ledger file version. Version 2 added the lock key,
+	// version 3 the signing seed.
+	FormatVersion = 3
 	// MaxAttempts is how many wrong codes a challenge allows before it is
 	// burned and the holder is marked as failed.
 	MaxAttempts = 3
@@ -59,7 +60,8 @@ type Ledger struct {
 	Total        int            `json:"total"`
 	IntervalDays int            `json:"intervalDays"`
 	SecretCheck  string         `json:"secretFingerprint"`
-	LockKey      string         `json:"lockKey"` // public; lets anyone with the ledger lock files for this set
+	LockKey      string         `json:"lockKey"`     // public; lets anyone with the ledger lock files for this set
+	SigningSeed  string         `json:"signingSeed"` // private; signs kits so forgeries can be told apart
 	Created      time.Time      `json:"created"`
 	EpochStarted time.Time      `json:"epochStarted,omitzero"` // when the current epoch began; Created for epoch 1
 	Holders      []*Holder      `json:"holders"`
@@ -165,9 +167,10 @@ type Event struct {
 
 // New creates a ledger for a fresh split. keys[i] and labels[i] belong to
 // the holder of share i+1. Empty labels become "Holder 1", "Holder 2", ...
-// lockKey is the public key that kits for this set are locked with.
+// lockKey is the public key that kits for this set are locked with, and
+// signingSeed the seed of the key that signs them.
 func New(setID [share.SetIDSize]byte, epoch uint32, threshold int, keys []checkin.Key,
-	labels []string, secretFingerprint, lockKey []byte, intervalDays int, now time.Time) (*Ledger, error) {
+	labels []string, secretFingerprint, lockKey, signingSeed []byte, intervalDays int, now time.Time) (*Ledger, error) {
 	if len(labels) != 0 && len(labels) != len(keys) {
 		return nil, fmt.Errorf("ledger: %d labels for %d holders", len(labels), len(keys))
 	}
@@ -184,6 +187,7 @@ func New(setID [share.SetIDSize]byte, epoch uint32, threshold int, keys []checki
 		IntervalDays: intervalDays,
 		SecretCheck:  hex.EncodeToString(secretFingerprint),
 		LockKey:      hex.EncodeToString(lockKey),
+		SigningSeed:  hex.EncodeToString(signingSeed),
 		Created:      now.UTC(),
 	}
 	for i, k := range keys {
@@ -239,12 +243,12 @@ func (l *Ledger) RecordKit(id, path string, epoch uint32, now time.Time) {
 // ID) are marked as belonging to the new epoch. On error the ledger is
 // unchanged.
 func (l *Ledger) Advance(threshold int, keys []checkin.Key, labels []string,
-	secretFingerprint, lockKey []byte, reason string, rewrapped []string, now time.Time) error {
+	secretFingerprint, lockKey, signingSeed []byte, reason string, rewrapped []string, now time.Time) error {
 	id, err := l.setID()
 	if err != nil {
 		return err
 	}
-	next, err := New(id, l.Epoch+1, threshold, keys, labels, secretFingerprint, lockKey, l.IntervalDays, now)
+	next, err := New(id, l.Epoch+1, threshold, keys, labels, secretFingerprint, lockKey, signingSeed, l.IntervalDays, now)
 	if err != nil {
 		return err
 	}
@@ -272,6 +276,15 @@ func (l *Ledger) Advance(threshold int, keys []checkin.Key, labels []string,
 	next.key = l.key
 	*l = *next
 	return nil
+}
+
+// SigningSeedBytes returns the seed of the key that signs kits.
+func (l *Ledger) SigningSeedBytes() ([]byte, error) {
+	b, err := hex.DecodeString(l.SigningSeed)
+	if err != nil || len(b) != 32 {
+		return nil, fmt.Errorf("%w: bad signing seed", ErrInvalid)
+	}
+	return b, nil
 }
 
 // LockKeyBytes returns the stored public lock key.
@@ -565,13 +578,17 @@ func (l *Ledger) validate() error {
 	if l.Format != FormatName {
 		return fmt.Errorf("%w: not a share-checkin ledger", ErrInvalid)
 	}
-	if l.Version == 1 {
-		return fmt.Errorf("%w: made by an earlier version of this proof of concept (no lock key); split again", ErrInvalid)
+	if l.Version == 1 || l.Version == 2 {
+		return fmt.Errorf("%w: made by an earlier version of this proof of concept (it can't sign kits); "+
+			"make a new one from k shares with rebuild-ledger", ErrInvalid)
 	}
 	if l.Version != FormatVersion {
 		return fmt.Errorf("%w: unsupported version %d", ErrInvalid, l.Version)
 	}
 	if _, err := l.LockKeyBytes(); err != nil {
+		return err
+	}
+	if _, err := l.SigningSeedBytes(); err != nil {
 		return err
 	}
 	if _, err := l.setID(); err != nil {

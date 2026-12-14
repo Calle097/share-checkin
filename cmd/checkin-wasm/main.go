@@ -116,6 +116,7 @@ var reasons = []struct {
 	{recovery.ErrTooLarge, "too-big"},
 	{kit.ErrWrongKey, "wrong-key"},
 	{kit.ErrDamaged, "damaged"},
+	{kit.ErrBadSignature, "bad-signature"},
 	{kit.ErrFormat, "not-a-kit"},
 	{kit.ErrUnsafeArchive, "unsafe"},
 }

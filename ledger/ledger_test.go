@@ -52,7 +52,11 @@ func fixture(t *testing.T) (*Ledger, []share.Share, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, err := New(id, 1, 2, keys, []string{"Holder 1", "", "Holder 3"}, fp, lockKey, 365, t0)
+	seed, err := kit.SigningSeed(secret, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := New(id, 1, 2, keys, []string{"Holder 1", "", "Holder 3"}, fp, lockKey, seed, 365, t0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +285,8 @@ func TestLoadRejectsBadLedgers(t *testing.T) {
 		"bad set ID":    strings.Replace(string(data), l.SetID, "zz", 1),
 		"bad check key": strings.Replace(string(data), l.Holders[0].CheckKey, "abcd", 1),
 		"wrong total":   strings.Replace(string(data), `"total": 3`, `"total": 4`, 1),
-		"old version":   strings.Replace(string(data), `"version": 2`, `"version": 1`, 1),
+		"old version":   strings.Replace(string(data), `"version": 3`, `"version": 2`, 1),
+		"no seed":       strings.Replace(string(data), l.SigningSeed, "", 1),
 		"no lock key":   strings.Replace(string(data), l.LockKey, "", 1),
 	}
 	for name, content := range cases {
@@ -298,17 +303,21 @@ func TestNewRejectsBadInput(t *testing.T) {
 	keys := make([]checkin.Key, 3)
 	fp := make([]byte, checkin.FingerprintSize)
 	lk := []byte{1, 2, 3}
-	if _, err := New(id, 1, 2, keys, []string{"only one"}, fp, lk, 365, t0); err == nil {
+	seed := make([]byte, 32)
+	if _, err := New(id, 1, 2, keys, []string{"only one"}, fp, lk, seed, 365, t0); err == nil {
 		t.Error("label count mismatch accepted")
 	}
-	if _, err := New(id, 1, 2, keys, nil, fp, lk, 0, t0); err == nil {
+	if _, err := New(id, 1, 2, keys, nil, fp, lk, seed, 0, t0); err == nil {
 		t.Error("zero interval accepted")
 	}
-	if _, err := New(id, 1, 4, keys, nil, fp, lk, 365, t0); err == nil {
+	if _, err := New(id, 1, 4, keys, nil, fp, lk, seed, 365, t0); err == nil {
 		t.Error("threshold above total accepted")
 	}
-	if _, err := New(id, 1, 2, keys, nil, fp, nil, 365, t0); err == nil {
+	if _, err := New(id, 1, 2, keys, nil, fp, nil, seed, 365, t0); err == nil {
 		t.Error("missing lock key accepted")
+	}
+	if _, err := New(id, 1, 2, keys, nil, fp, lk, seed[:10], 365, t0); err == nil {
+		t.Error("a short signing seed was accepted")
 	}
 }
 
@@ -372,7 +381,8 @@ func TestAdvance(t *testing.T) {
 	lockKey, _ := kit.LockKey(secret, id)
 	later := t0.Add(30 * day)
 	labels := []string{"Holder 1", "Holder 3", "Holder 4"}
-	if err := l.Advance(2, keys, labels, fp, lockKey, "lost USB stick", []string{"aa"}, later); err != nil {
+	newSeed, _ := kit.SigningSeed(secret, id)
+	if err := l.Advance(2, keys, labels, fp, lockKey, newSeed, "lost USB stick", []string{"aa"}, later); err != nil {
 		t.Fatal(err)
 	}
 
@@ -409,7 +419,7 @@ func TestAdvance(t *testing.T) {
 	}
 	// An invalid advance leaves the ledger alone.
 	before := *l
-	if err := l.Advance(9, keys, labels, fp, lockKey, "", nil, later); err == nil {
+	if err := l.Advance(9, keys, labels, fp, lockKey, newSeed, "", nil, later); err == nil {
 		t.Error("threshold above total accepted")
 	}
 	if l.Epoch != before.Epoch || l.LockKey != before.LockKey {

@@ -162,6 +162,7 @@ Nothing leaves the computer.
   - A strict Content-Security-Policy blocks all network access.
 - **Locking files:**
   - kits locked to a post-quantum hybrid public key (HPKE with ML-KEM-768 + X25519), so no shares are needed to lock;
+  - **signed** with ML-DSA-65, using a key derived from the split key, so forged kits are refused (on the command line and in the browser) without any extra key to hand out;
   - a fresh key per kit and chunked AES-256-GCM that detects any change, reordering or truncation;
   - unlocking with any *k* shares;
   - extraction that refuses hostile archives.
@@ -228,7 +229,7 @@ The tests check the code against outside references, not just against itself:
   - a failed reshare (damaged kit, wrong shares, bad options) leaves every file byte-for-byte unchanged.
 - **Recovery in a real browser:** a test plays an heir.
   - It loads a damaged kit, tries a share from another set and a mistyped code, then adds the missing share as a file.
-  - It checks that the damaged kit is refused, then unlocks the good one.
+  - It checks that the damaged kit and a forged kit are both refused, then unlocks the good one.
   - The zip the page offers must match the locked archive byte for byte (by SHA-256).
 - **Page lockdown:** every inline script and style must be allowed by hash, and nothing may load from outside.
 - **Kits:**
@@ -236,6 +237,7 @@ The tests check the code against outside references, not just against itself:
   - every header byte changed in turn;
   - chunks changed, swapped, truncated or extended;
   - wrong keys;
+  - forged kits (made with the real public lock key but another signer) and changed signatures, refused by every command and by the page;
   - hostile archives (path escapes, links, oversized contents);
   - checks that locking leaves the original files untouched.
 
@@ -246,8 +248,10 @@ The tests check the code against outside references, not just against itself:
 
 - **Post-quantum design.**
   - Check-ins use only SHA-256, HMAC and HKDF, plus Shamir sharing, which is secure without assumptions about computing power.
-  - Kits use a hybrid KEM (ML-KEM-768 + X25519) that stays secure as long as either half does.
-- **Anyone with the lock key can make a kit,** so unlock treats kit contents as untrusted. Signing kits is a possible later step.
+  - Kits use a hybrid KEM (ML-KEM-768 + X25519) that stays secure as long as either half does, and ML-DSA-65 signatures.
+- **Kits are signed.** The lock key is public, so anyone with it could encrypt a fake kit for your set. Kits are therefore signed with ML-DSA-65, and a kit that isn't signed with your set's key is refused.
+  - The signing key comes from the split key: its seed is kept in your encrypted ledger, and whoever unlocks derives the verification key from the shares. Nothing extra needs handing out.
+  - Extraction still treats contents as untrusted, as a second line of defence.
 - **Resharing needs *k* shares,** like unlocking, so it gives nobody new power. Someone with *k* shares *and* write access to your files could reshare to lock you out; an offline backup of your kits covers that. See [the design](docs/DESIGN.md#76-who-can-reshare-and-the-lockout-risk).
 - **The key is always 256 random bits,** never a password. The check keys are safe to store only because of this.
 - **The ledger is encrypted** with a key file kept elsewhere.

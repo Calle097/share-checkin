@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"share-checkin/checkin"
+	"share-checkin/kit"
 	"share-checkin/ledger"
 	"share-checkin/share"
 )
@@ -650,6 +652,53 @@ func TestHandover(t *testing.T) {
 	}
 	// The new version's shares work.
 	mustCLI(t, "handover", "-ledger", ledgerPath, "-shares", filepath.Join(newDir, "shares"), "-out", filepath.Join(base, "b4"))
+}
+
+// Anyone with the ledger's public lock key can encrypt a kit for the set,
+// but only the owner can sign one. A forgery must be refused everywhere.
+func TestForgedKitRefused(t *testing.T) {
+	setClock(t, time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC))
+	base := t.TempDir()
+	dir := filepath.Join(base, "set")
+	mustCLI(t, "split", "-out", dir)
+	useKey(t, dir)
+	ledgerPath := filepath.Join(dir, "ledger.json")
+	l, err := loadLedger(ledgerPath, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockKey, _ := l.LockKeyBytes()
+	setID, _ := l.SetIDBytes()
+	impostor, _ := mldsa.GenerateKey(mldsa.MLDSA65())
+	var archive bytes.Buffer
+	src, _ := makeFiles(t)
+	kit.WriteArchive(&archive, []string{filepath.Join(src, "single.txt")})
+	forged, err := kit.Seal(archive.Bytes(), lockKey, kit.Header{SetID: setID, Epoch: l.Epoch}, impostor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedPath := filepath.Join(base, "forged.sckit")
+	os.WriteFile(forgedPath, forged, 0o600)
+
+	attempts := map[string][]string{
+		"unlock":       {"unlock", "-kit", forgedPath, "-out", filepath.Join(base, "out"), shareFile(dir, 1), shareFile(dir, 2)},
+		"reshare -kit": {"reshare", "-ledger", ledgerPath, "-out", filepath.Join(base, "v2"), "-kit", forgedPath, shareFile(dir, 1), shareFile(dir, 2)},
+		"rebuild -kit": {"rebuild-ledger", "-out", filepath.Join(base, "rebuilt"), "-kit", forgedPath, shareFile(dir, 1), shareFile(dir, 2)},
+	}
+	for name, args := range attempts {
+		if _, errOut, code := cli(t, args...); code == 0 || !strings.Contains(errOut, "not made by the owner") {
+			t.Errorf("%s: exit %d, %s", name, code, errOut)
+		}
+	}
+	for _, p := range []string{"out", "v2", "rebuilt"} {
+		if _, err := os.Stat(filepath.Join(base, p)); err == nil {
+			t.Errorf("a refused forgery left %s behind", p)
+		}
+	}
+	// A genuine kit from the same ledger opens.
+	genuine := filepath.Join(base, "genuine.sckit")
+	mustCLI(t, "lock", "-ledger", ledgerPath, "-out", genuine, filepath.Join(src, "single.txt"))
+	mustCLI(t, "unlock", "-kit", genuine, "-out", filepath.Join(base, "ok"), shareFile(dir, 1), shareFile(dir, 2))
 }
 
 // A reshare that fails must leave everything exactly as it was.

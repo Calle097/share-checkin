@@ -82,6 +82,7 @@
     "wrong-version": "This locked file belongs to a different version of the set than these pages. After a reshare, use the newest pages: the version number is at the top of each page.",
     "wrong-key": "These shares can't open this locked file, or the file has been changed. Check that it's the right file.",
     "damaged": "The locked file is damaged or incomplete. Try another copy of it.",
+    "bad-signature": "This locked file was not made by the owner of this set, or it has been changed. It may be a fake, so it was not opened. Try another copy.",
     "not-a-kit": "That file isn't a locked kit. Its name should end in .sckit.",
     "too-big": "This locked file is too large for this page. Use the share-checkin program instead.",
     "unsafe": "The locked file contains files with unsafe names, so this page won't hand it over.",

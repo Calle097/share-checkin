@@ -184,14 +184,15 @@ The suite is the hybrid **ML-KEM-768 + X25519** KEM (`MLKEM768X25519` in Go's `c
 | Field | Size | Notes |
 |---|---|---|
 | magic | 5 | ASCII `SCKIT` |
-| version | 1 | `0x01` |
+| version | 1 | `0x02` (version 1 kits were unsigned and are refused) |
 | set ID | 16 | which split can open it |
 | epoch | 4 | |
 | KEM, KDF, AEAD IDs | 2 + 2 + 2 | the HPKE suite; anything else is refused |
-| chunk size | 4 | 65,536 in version 1 |
+| chunk size | 4 | 65,536 |
 | salt | 16 | random, for the payload key |
 | enc length, enc | 2 + 1,120 | HPKE encapsulated key |
 | wrapped key length, wrapped key | 2 + 48 | the data key, sealed with HPKE |
+| signature algorithm, length, signature | 2 + 2 + 3,309 | ML-DSA-65; see section 6.13 |
 | chunks | … | the encrypted archive |
 
 - **Data key:** each kit gets a fresh random 256-bit data key. It is sealed with HPKE (`info = "share-checkin v1 kit"`), with every header byte up to and including `enc` as additional data. Changing any of those bytes stops the kit from opening, and this is tested for every byte. Because the files are encrypted under a data key rather than directly under the lock key, a future reshare can re-wrap the 48-byte key without re-encrypting the files.
@@ -204,14 +205,12 @@ The suite is the hybrid **ML-KEM-768 + X25519** KEM (`MLKEM768X25519` in Go's `c
 - `unlock` decrypts and verifies the **whole** kit before extracting anything. It then extracts into a **new** folder, through a temporary folder that is renamed only on success.
 - Shares for unlocking can be the text files or the holders' HTML pages.
 
-**Hostile kits.** Anyone who has the lock key can make a kit, so a kit's contents are not proof that the owner made it, just as with age. Extraction therefore treats archives as untrusted:
+**Hostile kits.** The lock key is public, so anyone who has it can *encrypt* a kit for the set. Kits are therefore **signed** (section 6.13), and a kit without the owner's signature is refused. As a second line of defence, extraction still treats archives as untrusted:
 
 - names that could escape the folder are refused: `..`, absolute paths, drive letters, and Windows device names and alternate data streams;
 - symbolic links are refused;
 - files are created only if they don't already exist;
 - total size and entry count are capped, measured on the actual bytes written rather than the archive's own claims.
-
-Signing kits with the owner's key (ML-DSA, now in Go's standard library) would add proof of origin; that is a possible later step.
 
 **Portable names.** File names are checked once, by the same rules everywhere: when locking (so a kit is never made that can't be restored), before extracting on the command line, and in the browser before offering a download. A name must be relative, without `.` or `..` parts, without characters Windows forbids (`\ : < > " | ? *` and control characters), without Windows device names (`CON`, `NUL`, `COM1` and so on, also with an extension), and without parts ending in a dot or space. The command line also applies its own operating system's rules on top.
 
@@ -315,6 +314,31 @@ share-checkin handover -ledger ledger.json -shares <folder with share-N.txt/html
 
 The owner still decides how the bundle reaches the holder. The tool's rule is "in person", and the folder, which holds every holder's share, should be deleted from the owner's computer afterwards.
 
+### 6.13 Signed kits
+
+**The problem.** The lock key is public by design, so locking needs no shares. But then anyone who gets hold of the ledger's lock key can build a kit that decrypts correctly for the set. Someone could plant such a kit next to holders' pages, with misleading documents or a harmful file inside, and recovery would open it as if it were genuine.
+
+**The answer: kits are signed by the owner** with **ML-DSA-65** (FIPS 204), the post-quantum signature standard, from Go's standard library.
+
+```
+signing seed = HKDF-SHA256(IKM = secret, salt = set ID, info = "share-checkin v1 signing-seed", L = 32)
+signing key  = ML-DSA-65 key from that seed
+signature    = ML-DSA-65(context "share-checkin v1 kit",
+                         SHA-512("share-checkin v1 kit-digest" || every header byte before the signature || every chunk as stored))
+```
+
+**Where the keys live:**
+- **Signing.** The seed is stored in the ledger, which is encrypted (section 6.11), so `lock` signs without gathering any shares. Like the lock key, it is derived from the secret.
+- **Verifying.** Whoever unlocks a kit has rebuilt the secret from *k* shares, so they **derive the verification key themselves**. No key has to be embedded in pages, handed out, or trusted separately. A holder's page checks signatures the same way.
+- **After a rebuild.** `rebuild-ledger` recreates the same seed from *k* shares, so kits made before a lost ledger still verify.
+- **After a reshare.** The new secret gives a new signing key, and every re-wrapped kit is **re-signed**: the re-wrap first verifies the old signature, then signs the new header and the unchanged chunks.
+
+**Placement.** The signature sits in the header, so the reader's "final chunk at end of file" rule still holds. It covers the header and every chunk, but it can only be computed after the last chunk. `lock` therefore writes a placeholder and fills it in once the kit is complete, writing to the temporary file before it is renamed into place. The reader hashes the chunks as it decrypts and checks the signature at the end. As always, nothing is trusted or extracted before the whole kit has verified.
+
+**What a valid signature proves:** the kit was made by someone holding this set's signing seed, which means the owner (through the ledger and its key file) or a group of *k* holders together. Either could already read everything, so they can't use a signature to gain anything.
+
+**What it doesn't prove:** that the owner meant every file inside to be trusted. A stolen ledger *and* key file would also allow signing (section 7.2).
+
 ## 7. Security analysis
 
 ### 7.1 What a check-in proves
@@ -328,6 +352,7 @@ It does **not** prove that the share hasn't been copied, that the holder will co
 The ledger is encrypted (section 6.11), so the ledger file alone gives a thief nothing beyond the set label. With the ledger *and* its key file, they get the holder list, their labels, the kit paths and the check keys:
 
 - **They can fake passing check-ins** for those holders. The owner would then believe a share is fine when it may not be. This is why the key file should be kept apart from the ledger.
+- **They can sign kits** that will verify as the owner's (section 6.13), and lock new ones. They still can't open any kit.
 - **They cannot recover any share.** With *k − 2* or fewer other shares, the target share is uniformly random, and a one-way hash of it reveals nothing.
 - **With *k − 1* shares,** the remaining share is fixed by the secret, so the check key (and the fingerprint) become a way to test guesses at the secret. That is infeasible because the secret is 256 random bits: 2²⁵⁶ guesses, or about 2¹²⁸ for a quantum computer using Grover's algorithm. **This is why the secret must never be a password or other guessable value.**
 
@@ -341,7 +366,7 @@ The ledger is encrypted (section 6.11), so the ledger file alone gives a thief n
 
 Check-ins use only SHA-256, HMAC-SHA256 and HKDF-SHA256, plus Shamir sharing, which is information-theoretically secure.
 
-Kits use the hybrid ML-KEM-768 + X25519 KEM (section 6.8). Its X25519 half is the kind of public-key maths a quantum computer could break, but the ML-KEM half is designed to resist it, and the hybrid holds as long as either half does.
+Kits use the hybrid ML-KEM-768 + X25519 KEM (section 6.8). Its X25519 half is the kind of public-key maths a quantum computer could break, but the ML-KEM half is designed to resist it, and the hybrid holds as long as either half does. Kits are signed with ML-DSA-65 (section 6.13), a post-quantum signature scheme.
 
 The public lock key is a one-way function of the secret, like the check keys and the fingerprint (section 7.2). Breaking its X25519 half would reveal only an X25519 private key derived from the secret through a hash, not the secret.
 
@@ -381,9 +406,10 @@ The code is checked against outside references, not only against itself:
 - Ledger rules, the command-line flow end to end, and fuzzing of splitting, combining and share parsing.
 - **Kits:**
   - round trips at awkward sizes (empty, 1 byte, one byte under and over a chunk, exact multiples), with large and tiny writes;
-  - every header byte changed one at a time;
+  - every header byte changed one at a time, the signature included;
   - chunks changed, swapped, cut at and inside chunk boundaries, or extended;
   - wrong keys;
+  - **forgeries**, made with the set's real lock key but another signer, and changed signatures. These are refused by the kit reader, by recovery, by `unlock`, `reshare -kit` and `rebuild-ledger -kit`, and by the holder page in the browser, which also must not offer the forged contents. Re-wrapped kits verify only with the new key;
   - archives with hostile names, links, and contents over the limits, with checks that nothing is written outside the output folder and no partial output is left;
   - inputs confirmed unchanged after locking;
   - the full `split`, `lock`, `unlock` flow using a text share plus a holder page.
@@ -428,8 +454,7 @@ These would extend the experiment. They are not a commitment.
    - Replies are parsed for a 6-digit code only.
    - Automation must not weaken the "digits only, no links" habit.
    - An alternative is a "mailbox" relay that only passes challenges and codes, holds no secrets, and can disappear without losing anything.
-2. **Signed kits:** sign kits with an owner key (ML-DSA) so heirs can tell a kit really came from the owner.
-3. **Sharing the check-in idea** with existing split-key tools, if it is useful to them. This project is a standalone exploration and doesn't depend on any of them.
+2. **Sharing the check-in idea** with existing split-key tools, if it is useful to them. This project is a standalone exploration and doesn't depend on any of them.
 
 ## 10. Open questions
 

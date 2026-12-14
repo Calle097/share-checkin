@@ -2,8 +2,9 @@ package kit
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/hpke"
-	"encoding/binary"
+	"crypto/mldsa"
 	"fmt"
 	"io"
 	"os"
@@ -26,17 +27,22 @@ func Inspect(path string) (Header, string, error) {
 
 // RewrapToTemp prepares a re-wrapped copy of the kit at path, for a reshare:
 // the same encrypted contents, with the data key sealed again to a new lock
-// key and the header updated to the new epoch. The old lock key can't open
-// the copy.
+// key, the header updated to the new epoch, and a new signature. The old
+// lock key can't open the copy.
 //
-// It first verifies the whole kit with oldKey, so a damaged kit is never
-// carried forward. The copy is written to a temporary file next to path,
-// whose name is returned; the caller renames it over path to commit, or
-// removes it to abandon. The original is not touched.
-func RewrapToTemp(path string, oldKey hpke.PrivateKey, newLockKey []byte, nh Header) (string, error) {
+// It first verifies the whole kit, including its signature, with the old
+// keys, so a damaged or forged kit is never carried forward. The copy is
+// written to a temporary file next to path, whose name is returned; the
+// caller renames it over path to commit, or removes it to abandon. The
+// original is not touched.
+func RewrapToTemp(path string, oldKey hpke.PrivateKey, oldVerify *mldsa.PublicKey,
+	newLockKey []byte, newSigner *mldsa.PrivateKey, nh Header) (string, error) {
 	pk, err := ParseLockKey(newLockKey)
 	if err != nil {
 		return "", err
+	}
+	if oldVerify == nil || newSigner == nil {
+		return "", fmt.Errorf("kit: re-wrapping needs the old verification key and the new signing key")
 	}
 
 	f, err := os.Open(path)
@@ -57,12 +63,11 @@ func RewrapToTemp(path string, oldKey hpke.PrivateKey, newLockKey []byte, nh Hea
 	}
 	defer clear(dk)
 
-	// Verify every chunk before carrying the kit forward.
-	g, err := payloadCipher(dk, l.salt)
+	// Verify every chunk and the signature before carrying the kit forward.
+	verify, err := l.contents(dk, oldVerify)
 	if err != nil {
 		return "", err
 	}
-	verify := &reader{src: l.body, aead: g, ct: make([]byte, ChunkSize+gcmOverhead)}
 	if _, err := io.Copy(io.Discard, verify); err != nil {
 		return "", fmt.Errorf("%s: %w", path, err)
 	}
@@ -77,8 +82,8 @@ func RewrapToTemp(path string, oldKey hpke.PrivateKey, newLockKey []byte, nh Hea
 	if err != nil {
 		return "", fmt.Errorf("kit: %w", err)
 	}
-	hdr := binary.BigEndian.AppendUint16(prefix, uint16(len(wrapped)))
-	hdr = append(hdr, wrapped...)
+	signed := signedHeader(prefix, wrapped)
+	digest := newDigest(signed)
 
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".rewrap-*")
 	if err != nil {
@@ -90,17 +95,25 @@ func RewrapToTemp(path string, oldKey hpke.PrivateKey, newLockKey []byte, nh Hea
 		return "", err
 	}
 	bw := bufio.NewWriterSize(tmp, 1<<20)
-	if _, err := bw.Write(hdr); err != nil {
+	if _, err := bw.Write(append(bytes.Clone(signed), make([]byte, SignatureSize)...)); err != nil {
 		return fail(err)
 	}
-	// Copy the encrypted chunks byte for byte from the original.
+	// Copy the encrypted chunks byte for byte from the original, hashing
+	// them for the new signature.
 	if _, err := f.Seek(l.headerLen(), io.SeekStart); err != nil {
 		return fail(err)
 	}
-	if _, err := io.Copy(bw, f); err != nil {
+	if _, err := io.Copy(bw, io.TeeReader(f, digest)); err != nil {
 		return fail(err)
 	}
 	if err := bw.Flush(); err != nil {
+		return fail(err)
+	}
+	sig, err := newSigner.Sign(nil, digest.Sum(nil), signOptions())
+	if err != nil {
+		return fail(fmt.Errorf("kit: signing: %w", err))
+	}
+	if _, err := tmp.WriteAt(sig, int64(len(signed))); err != nil {
 		return fail(err)
 	}
 	if err := tmp.Sync(); err != nil {

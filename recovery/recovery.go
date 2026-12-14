@@ -65,8 +65,9 @@ func Secret(shares []share.Share) ([]byte, share.Share, error) {
 }
 
 // OpenKit decrypts a kit with an already rebuilt secret and returns the
-// archive inside. Everything is verified before it returns: a damaged or
-// altered kit gives an error, never partial contents.
+// archive inside. Everything is verified before it returns, the owner's
+// signature included: a damaged, altered or forged kit gives an error,
+// never partial contents.
 func OpenKit(kitData io.Reader, secret []byte, s share.Share) ([]byte, error) {
 	locked, err := kit.Parse(kitData)
 	if err != nil {
@@ -84,7 +85,13 @@ func OpenKit(kitData io.Reader, secret []byte, s share.Share) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := locked.Unlock(key)
+	// The verification key comes from the secret too, so a kit made by
+	// anyone without the owner's signing key is refused.
+	verify, err := kit.VerifyKey(secret, s.SetID)
+	if err != nil {
+		return nil, err
+	}
+	r, err := locked.Unlock(key, verify)
 	if err != nil {
 		return nil, err
 	}

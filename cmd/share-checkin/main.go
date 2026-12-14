@@ -186,7 +186,11 @@ func cmdSplit(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	l, err := ledger.New(setID, 1, *k, keys, labelList, fp, lockKey, *interval, now())
+	seed, err := kit.SigningSeed(secret, setID)
+	if err != nil {
+		return err
+	}
+	l, err := ledger.New(setID, 1, *k, keys, labelList, fp, lockKey, seed, *interval, now())
 	if err != nil {
 		return err
 	}
@@ -357,7 +361,11 @@ func cmdRebuildLedger(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	l, err := ledger.New(first.SetID, first.Epoch, int(first.Threshold), keys, labelList, fp, lockKey, *interval, now())
+	seed, err := kit.SigningSeed(secret, first.SetID) // the same signing key as before
+	if err != nil {
+		return err
+	}
+	l, err := ledger.New(first.SetID, first.Epoch, int(first.Threshold), keys, labelList, fp, lockKey, seed, *interval, now())
 	if err != nil {
 		return err
 	}
@@ -888,6 +896,10 @@ func cmdReshare(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	oldVerify, err := kit.VerifyKey(secret, setID)
+	if err != nil {
+		return err
+	}
 
 	// A brand-new secret for the next epoch.
 	nextEpoch := l.Epoch + 1
@@ -899,6 +911,14 @@ func cmdReshare(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	newLockKey, err := kit.LockKey(newSecret, setID)
+	if err != nil {
+		return err
+	}
+	newSeed, err := kit.SigningSeed(newSecret, setID)
+	if err != nil {
+		return err
+	}
+	newSigner, err := kit.NewSigner(newSeed)
 	if err != nil {
 		return err
 	}
@@ -955,7 +975,7 @@ func cmdReshare(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	for _, j := range jobs {
-		j.tmp, err = kit.RewrapToTemp(j.path, oldKey, newLockKey, kit.Header{SetID: setID, Epoch: nextEpoch})
+		j.tmp, err = kit.RewrapToTemp(j.path, oldKey, oldVerify, newLockKey, newSigner, kit.Header{SetID: setID, Epoch: nextEpoch})
 		if err != nil {
 			cleanup()
 			return fmt.Errorf("nothing was changed: %w", err)
@@ -981,7 +1001,7 @@ func cmdReshare(args []string, stdout, stderr io.Writer) error {
 		rewrapped = append(rewrapped, j.id)
 	}
 	from := l.Epoch
-	if err := l.Advance(threshold, keys, labels, fp, newLockKey, *reason, rewrapped, now()); err != nil {
+	if err := l.Advance(threshold, keys, labels, fp, newLockKey, newSeed, *reason, rewrapped, now()); err != nil {
 		return err
 	}
 	for _, j := range jobs {
@@ -1079,6 +1099,15 @@ func cmdLock(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	seed, err := l.SigningSeedBytes()
+	if err != nil {
+		return err
+	}
+	signer, err := kit.NewSigner(seed)
+	clear(seed)
+	if err != nil {
+		return err
+	}
 
 	// Write to a temporary file and rename it at the end, so a failure
 	// never leaves a half-written kit behind.
@@ -1094,7 +1123,7 @@ func cmdLock(args []string, stdout, stderr io.Writer) error {
 		}
 	}()
 	bw := bufio.NewWriterSize(tmp, 1<<20)
-	w, err := kit.NewWriter(bw, lockKey, kit.Header{SetID: setID, Epoch: l.Epoch})
+	w, err := kit.NewWriter(bw, lockKey, kit.Header{SetID: setID, Epoch: l.Epoch}, signer)
 	if err != nil {
 		return err
 	}
@@ -1106,6 +1135,9 @@ func cmdLock(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	if err := bw.Flush(); err != nil {
+		return err
+	}
+	if err := w.WriteSignatureAt(tmp); err != nil { // the signature goes in the header
 		return err
 	}
 	if err := tmp.Sync(); err != nil {

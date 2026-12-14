@@ -151,7 +151,7 @@ func TestAdvanceKeepsEncryption(t *testing.T) {
 	k := NewKey()
 	l.SetKey(&k)
 	keys := make([]checkin.Key, 3)
-	if err := l.Advance(2, keys, nil, make([]byte, 8), []byte{1}, "", nil, t0); err != nil {
+	if err := l.Advance(2, keys, nil, make([]byte, 8), []byte{1}, make([]byte, 32), "", nil, t0); err != nil {
 		t.Fatal(err)
 	}
 	if !l.Encrypted() {

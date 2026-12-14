@@ -3,6 +3,7 @@ package page
 import (
 	"bytes"
 	"context"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -214,8 +215,8 @@ func runInBrowser(t *testing.T, browser, doc string, out any) {
 
 // recoveryHarness plays an heir: it loads a damaged kit, tries a share from
 // another set, adds the missing share as a file, unlocks (which must fail on
-// the damaged kit), switches to the good kit, unlocks again and hashes the
-// zip the page offers for download.
+// the damaged kit), tries a forged kit (which must be refused), switches to
+// the good kit, unlocks again and hashes the zip the page offers.
 const recoveryHarness = `(() => {
   const P = %s;
   const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
@@ -256,6 +257,12 @@ const recoveryHarness = `(() => {
     await until(finished);
     out.damagedMessage = $("recovery-message").textContent;
 
+    setFiles($("kit-file"), [new File([b64(P.forged)], "family.sckit")]);
+    $("unlock").click();
+    await until(finished);
+    out.forgedMessage = $("recovery-message").textContent;
+    out.forgedShown = !$("recovery-result").hidden;
+
     setFiles($("kit-file"), [new File([b64(P.kit)], "family.sckit")]);
     $("unlock").click();
     await until(finished);
@@ -274,8 +281,9 @@ const recoveryHarness = `(() => {
   });
 })();`
 
-// newSet makes a fresh k-of-n split and returns its shares and lock key.
-func newSet(t *testing.T, k, n int) ([]share.Share, []byte) {
+// newSet makes a fresh k-of-n split and returns its shares, its lock key
+// and its signing key.
+func newSet(t *testing.T, k, n int) ([]share.Share, []byte, *mldsa.PrivateKey) {
 	t.Helper()
 	secret := make([]byte, 32)
 	rand.Read(secret)
@@ -295,7 +303,12 @@ func newSet(t *testing.T, k, n int) ([]share.Share, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return shares, lockKey
+	seed, _ := kit.SigningSeed(secret, id)
+	signer, err := kit.NewSigner(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return shares, lockKey, signer
 }
 
 // An heir, using only a holder page in a real browser, must be able to
@@ -308,8 +321,8 @@ func TestRecoveryInBrowser(t *testing.T) {
 	if browser == "" {
 		t.Skip("no Chrome or Edge found; set CHROME to its path")
 	}
-	shares, lockKey := newSet(t, 2, 3)
-	other, _ := newSet(t, 2, 3)
+	shares, lockKey, signer := newSet(t, 2, 3)
+	other, _, impostor := newSet(t, 2, 3)
 
 	// Files generated from scratch, archived and locked as the CLI would.
 	src := t.TempDir()
@@ -322,19 +335,23 @@ func TestRecoveryInBrowser(t *testing.T) {
 	if _, err := kit.WriteArchive(&archive, []string{filepath.Join(src, "letters"), filepath.Join(src, "data.bin")}); err != nil {
 		t.Fatal(err)
 	}
-	var kitBuf bytes.Buffer
-	w, err := kit.NewWriter(&kitBuf, lockKey, kit.Header{SetID: shares[0].SetID, Epoch: 1})
+	header := kit.Header{SetID: shares[0].SetID, Epoch: 1}
+	kitBytes, err := kit.Seal(archive.Bytes(), lockKey, header, signer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.Write(archive.Bytes())
-	w.Close()
-	damaged := bytes.Clone(kitBuf.Bytes())
+	damaged := bytes.Clone(kitBytes)
 	damaged[len(damaged)-20] ^= 1
+	// A forgery: the set's public lock key, but another signer.
+	forged, err := kit.Seal([]byte("not a real archive"), lockKey, header, impostor)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	params, _ := json.Marshal(map[string]string{
-		"kit":           base64.StdEncoding.EncodeToString(kitBuf.Bytes()),
+		"kit":           base64.StdEncoding.EncodeToString(kitBytes),
 		"damaged":       base64.StdEncoding.EncodeToString(damaged),
+		"forged":        base64.StdEncoding.EncodeToString(forged),
 		"otherSetShare": other[0].Text(),
 		"shareFile":     share.FormatFile(shares[2]),
 	})
@@ -343,7 +360,8 @@ func TestRecoveryInBrowser(t *testing.T) {
 	var got struct {
 		InitialStatus, OtherSetMessage, TypoMessage, AfterAddStatus, ShareList string
 		DamagedMessage, FinalMessage, DownloadName, ZipSHA256, Exception       string
-		UnlockDisabledWithOneShare                                             bool
+		ForgedMessage                                                          string
+		UnlockDisabledWithOneShare, ForgedShown                                bool
 		Files                                                                  []string
 	}
 	runInBrowser(t, browser, doc, &got)
@@ -359,6 +377,7 @@ func TestRecoveryInBrowser(t *testing.T) {
 		{"share list", got.ShareList, "Share 2 of 3 (this page)"},
 		{"share list", got.ShareList, "Share 3 of 3"},
 		{"damaged kit", got.DamagedMessage, "damaged"},
+		{"forged kit", got.ForgedMessage, "not made by the owner"},
 		{"download name", got.DownloadName, "set-" + shares[0].SetLabel() + "-files.zip"},
 	}
 	for _, c := range checks {
@@ -368,6 +387,9 @@ func TestRecoveryInBrowser(t *testing.T) {
 	}
 	if !got.UnlockDisabledWithOneShare {
 		t.Error("unlock was enabled with only one share")
+	}
+	if got.ForgedShown {
+		t.Error("the page offered the contents of a forged kit")
 	}
 	if got.FinalMessage != "" {
 		t.Errorf("unlocking the good kit showed %q", got.FinalMessage)
