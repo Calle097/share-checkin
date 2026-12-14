@@ -107,6 +107,18 @@ share-checkin rebuild-ledger -out demo-rebuilt -kit family.sckit demo2/shares/sh
 
 The ledger is encrypted with the key file `split` creates (`ledger-key.txt`). Commands take it with `-key` or from `SHARE_CHECKIN_KEY`. In real use, move the key file away from the ledger: a USB stick, a password manager or a printout.
 
+**Check-ins by email (optional):**
+
+```
+share-checkin email-setup  -ledger demo/ledger.json -from "You <you@example.com>" -smtp smtp.example.com:587 -imap imap.example.com:993
+share-checkin holder-email -ledger demo/ledger.json -holder 2 -email holder2@example.org
+export SHARE_CHECKIN_MAIL_PASSWORD=...     # an app password; never stored
+share-checkin email-send   -ledger demo/ledger.json     # challenges to everyone due
+share-checkin email-check  -ledger demo/ledger.json     # reads replies, verifies the codes
+```
+
+The emails are plain text with no links or attachments. The inbox is opened read-only. A reply only counts if it answers that check-in, comes from the holder's address and contains exactly one code; anything unclear is left for you, without using up an attempt. The email channel doesn't have to be trusted: a code can only be computed from the holder's share. This has been tested against fake mail servers only, not real providers, and providers that require OAuth sign-in (such as Outlook.com) aren't supported.
+
 (Use the number and code your own run prints.) `split` writes, for each holder, `share-N.html` (their check-in page) and `share-N.txt` (a printable backup). Open `demo/shares/share-2.html` in a browser to see what a holder sees.
 
 `status` after one check-in:
@@ -186,10 +198,15 @@ Nothing leaves the computer.
   - a folder per holder with their page, verified kit copies and a plain-language note;
   - stale shares are refused;
   - the ledger tracks which holders lack newer kits.
+- **Check-ins by email** (optional):
+  - SMTP sending with TLS required;
+  - a small read-only IMAP client written for this project;
+  - replies are matched to their check-in, checked against the holder's address and DMARC, and read carefully for exactly one code;
+  - the password is never stored.
 
 **Possible next steps** (for exploring the idea further, not a commitment)
 
-- [ ] Optional email automation: send challenges and read the replies
+- [ ] OAuth sign-in for mail providers that require it, and safely scheduled email check-ins
 - [ ] Sharing the check-in idea with existing split-key tools, if it is useful to them
 
 ## Tests
@@ -215,6 +232,12 @@ The tests check the code against outside references, not just against itself:
   - status rules and calendar output
   - the full flow end to end
 - **The holder page in a real browser:** a test opens a generated page in headless Chrome (or Edge), types challenges into it and presses the button. The page must show exactly the codes the Go code computes, and must reject mistyped numbers. If no browser is found, the test is skipped.
+- **Email check-ins,** against fake SMTP and IMAP servers that run inside the tests:
+  - TLS is required, and the inbox is never written to;
+  - a correct reply with the original quoted passes;
+  - an ambiguous reply uses no attempt;
+  - a DMARC-failing forgery and a stranger's reply are ignored;
+  - no reply is read twice.
 - **Handover:**
   - bundles hold byte-identical copies of the shares, pages and kits;
   - what is in two bundles is enough to recover;

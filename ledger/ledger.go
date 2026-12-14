@@ -68,7 +68,20 @@ type Ledger struct {
 	Kits         []KitRecord    `json:"kits,omitempty"`
 	Retired      []RetiredEpoch `json:"retiredEpochs,omitempty"`
 
+	// Mail holds the owner's mail settings for emailed check-ins. Never the
+	// password, which is only given at run time.
+	Mail *MailSettings `json:"mail,omitempty"`
+
 	key *Key // when set, Save writes the ledger encrypted with it
+}
+
+// MailSettings describes the owner's mail account (see package mailer).
+type MailSettings struct {
+	From            string `json:"from"`
+	Username        string `json:"username,omitempty"`
+	SMTP            string `json:"smtp"`
+	IMAP            string `json:"imap"`
+	SMTPImplicitTLS bool   `json:"smtpImplicitTLS,omitempty"`
 }
 
 // SetKey makes Save encrypt the ledger with k, or write it in plain JSON
@@ -107,6 +120,8 @@ type Holder struct {
 	Pending        *Pending   `json:"pending,omitempty"`
 	UsedChallenges []string   `json:"usedChallenges,omitempty"`
 	History        []Event    `json:"history,omitempty"`
+	// Email is where emailed check-ins go, if the owner set it.
+	Email string `json:"email,omitempty"`
 	// BundledKits lists the IDs of the kits included in the holder's most
 	// recent handover bundle.
 	BundledKits []string   `json:"bundledKits,omitempty"`
@@ -157,6 +172,48 @@ type Pending struct {
 	Challenge string    `json:"challenge"`
 	Issued    time.Time `json:"issued"`
 	Attempts  int       `json:"attempts"`
+	// SentMessageID is the Message-ID of the email that carried the
+	// challenge, when it was emailed; replies refer to it.
+	SentMessageID string `json:"sentMessageId,omitempty"`
+	// SeenReplies lists the Message-IDs of replies already read, so none is
+	// used twice.
+	SeenReplies []string `json:"seenReplies,omitempty"`
+}
+
+// MarkEmailed records that a holder's open challenge was sent by email.
+func (l *Ledger) MarkEmailed(index int, messageID string, now time.Time) error {
+	h, err := l.Holder(index)
+	if err != nil {
+		return err
+	}
+	if h.Pending == nil {
+		return ErrNoPending
+	}
+	h.Pending.SentMessageID = messageID
+	h.addEvent(now, "challenge emailed to "+h.Email)
+	return nil
+}
+
+// ReplySeen reports whether a reply has already been read for a holder's
+// open challenge.
+func (l *Ledger) ReplySeen(index int, messageID string) bool {
+	h, err := l.Holder(index)
+	if err != nil || h.Pending == nil {
+		return false
+	}
+	return slices.Contains(h.Pending.SeenReplies, messageID)
+}
+
+// MarkReplySeen records that a reply was read, with what came of it.
+func (l *Ledger) MarkReplySeen(index int, messageID, outcome string, now time.Time) {
+	h, err := l.Holder(index)
+	if err != nil {
+		return
+	}
+	if h.Pending != nil {
+		h.Pending.SeenReplies = append(h.Pending.SeenReplies, messageID)
+	}
+	h.addEvent(now, "emailed reply: "+outcome)
 }
 
 // Event is one line of a holder's history.
@@ -272,6 +329,18 @@ func (l *Ledger) Advance(threshold int, keys []checkin.Key, labels []string,
 		if moved[next.Kits[i].ID] {
 			next.Kits[i].Epoch = next.Epoch
 		}
+	}
+	// Mail settings carry over, and so do the addresses of holders who stay
+	// (matched by label).
+	next.Mail = l.Mail
+	emails := map[string]string{}
+	for _, h := range l.Holders {
+		if h.Email != "" {
+			emails[h.Label] = h.Email
+		}
+	}
+	for _, h := range next.Holders {
+		h.Email = emails[h.Label]
 	}
 	next.key = l.key
 	*l = *next
@@ -436,6 +505,7 @@ type HolderStatus struct {
 	LastVerified *time.Time
 	NextDue      time.Time
 	Pending      bool
+	Emailed      bool // the open challenge went out by email
 }
 
 // Report is the status of a whole split.
@@ -455,7 +525,8 @@ func (l *Ledger) Status(now time.Time) Report {
 	interval := time.Duration(l.IntervalDays) * 24 * time.Hour
 	r := Report{Threshold: l.Threshold, Total: l.Total}
 	for _, h := range l.Holders {
-		st := HolderStatus{Index: h.Index, Label: h.Label, LastVerified: h.LastVerified, Pending: h.Pending != nil}
+		st := HolderStatus{Index: h.Index, Label: h.Label, LastVerified: h.LastVerified, Pending: h.Pending != nil,
+			Emailed: h.Pending != nil && h.Pending.SentMessageID != ""}
 		switch {
 		case h.LastFailed != nil && (h.LastVerified == nil || h.LastFailed.After(*h.LastVerified)):
 			st.State, st.NextDue = StateFailed, *h.LastFailed

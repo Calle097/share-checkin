@@ -339,6 +339,42 @@ signature    = ML-DSA-65(context "share-checkin v1 kit",
 
 **What it doesn't prove:** that the owner meant every file inside to be trusted. A stolen ledger *and* key file would also allow signing (section 7.2).
 
+### 6.14 Check-ins by email (optional)
+
+Phoning every holder doesn't scale and is easy to forget, so check-ins can also run by email:
+
+```
+share-checkin email-setup  -ledger L -from "You <you@example.com>" -smtp smtp.example.com:587 -imap imap.example.com:993
+share-checkin holder-email -ledger L -holder 2 -email holder2@example.org
+share-checkin email-send   -ledger L        # challenges to everyone due (or -holders 2,3)
+share-checkin email-check  -ledger L        # read the replies, verify the codes
+```
+
+**The pieces:**
+- **Sending:** SMTP with Go's `net/smtp`. TLS is required: either from the start (port 465) or via STARTTLS, and the tool refuses to send to a server that offers neither.
+- **Reading:** a small IMAP client written for this project (Go has none). It signs in, opens the inbox with `EXAMINE`, which is **read-only**, searches by subject, and fetches with `BODY.PEEK[]`. It never marks, moves or deletes anything.
+- **Password:** never stored. It is read at run time from `SHARE_CHECKIN_MAIL_PASSWORD`. Providers' "app passwords" work. Providers that only allow OAuth sign-in (such as Outlook.com) are not supported by this proof of concept.
+- **Stored in the encrypted ledger:** the mail settings and the holders' addresses. A reshare carries them over.
+
+**The email** is plain text, with no links and no attachments, keeping to the phishing rules of section 7.5. It says which page to open and which number to type, and asks for a reply with only the code. Its subject carries a tag such as `Share check-in [4981-3D06 v1 #2]`, and the tool remembers its Message-ID. **It deliberately contains no six-digit number,** so a quoted copy in a reply can't be mistaken for the code.
+
+**Reading a reply:**
+1. **Match it to the check-in.** A reply counts if its In-Reply-To or References header points at the check-in email. A reply with neither header is matched by its subject, and only if it arrived after the challenge was issued.
+2. **Check the sender.** The reply must come from the holder's address. A reply that the receiving server marks as failing **DMARC**, so probably forged, is ignored.
+3. **Find the code.** Quoted text is set aside: lines starting with `>`, and everything after "On … wrote:" or similar markers. In what's left, the tool looks for a six-digit number written as `123456`, `123 456` or `123-456`. A run like `999-736-1416` counts as one ten-digit number, not a code.
+4. **Never guess.** Only if exactly one code is found is it checked. That uses one of the three attempts, as in a check-in by phone. Anything unclear is reported for the owner to read, and **no attempt is used**. Every reply is remembered, so none is read twice.
+
+**Why the email channel doesn't need to be trusted.** The code can only be computed from the holder's share, so:
+- someone who reads or forges emails, or even controls the owner's mailbox, can't make a check-in pass;
+- the worst they can do is hide replies, or send wrong codes that use up attempts. That shows up as a failed check-in, and the owner then talks to the holder;
+- the challenge and the code reveal nothing about the share (section 7.3).
+
+What email does add is a new habit for holders, so the phishing rules matter more (section 7.5): a check-in email never contains a link or a file, and only ever asks for a code.
+
+**Running it regularly.** `email-send` and `email-check` can be scheduled, for example with Windows Task Scheduler, with the ledger key and mail password given through environment variables. Doing that safely on a shared computer is left open.
+
+**Tested** against fake SMTP and IMAP servers that run inside the tests (`mailer/mailtest`): TLS with a throwaway certificate, STARTTLS and TLS from the start, sign-in, read-only access enforced by the fake, and realistic replies. Real providers have **not** been tried, which would need a real account and real email.
+
 ## 7. Security analysis
 
 ### 7.1 What a check-in proves
@@ -436,6 +472,12 @@ The code is checked against outside references, not only against itself:
   - round trips, and saving again stays encrypted;
   - a missing, wrong or damaged key, and a tampered set label or ciphertext, each give their own error;
   - a key-file typo check, and plain ledgers still loading and converting.
+- **Email check-ins:**
+  - sending refuses servers without TLS, untrusted certificates and header injection;
+  - reading works with plain, multipart (quoted-printable) and base64 HTML replies;
+  - a table of reply texts checks the code extraction, including quoted challenges, two codes, and phone numbers;
+  - an end-to-end run covers a correct reply with the original quoted, an ambiguous reply (no attempt used), a DMARC-failing forgery and a reply from a stranger (both ignored), no reply read twice, and nothing re-sent to holders who are waiting;
+  - the fake IMAP server refuses any write, and the tests confirm the client never tries one.
 - **Handover bundles:**
   - shares, pages and kits are copied byte for byte (kit files with the same name are kept apart);
   - recovery works from what two bundles contain;
@@ -449,11 +491,7 @@ The code is checked against outside references, not only against itself:
 
 These would extend the experiment. They are not a commitment.
 
-1. **Email automation (optional):** the tool sends challenge emails and reads replies by itself (SMTP is in Go's standard library; IMAP is not). Points to design:
-   - Your email account and its login become part of the setup.
-   - Replies are parsed for a 6-digit code only.
-   - Automation must not weaken the "digits only, no links" habit.
-   - An alternative is a "mailbox" relay that only passes challenges and codes, holds no secrets, and can disappear without losing anything.
+1. **OAuth sign-in** for mail providers that no longer accept app passwords, and safe scheduling of the email commands.
 2. **Sharing the check-in idea** with existing split-key tools, if it is useful to them. This project is a standalone exploration and doesn't depend on any of them.
 
 ## 10. Open questions

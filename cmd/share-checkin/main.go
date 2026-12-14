@@ -59,6 +59,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 		"encrypt-ledger": cmdEncryptLedger,
 		"rebuild-ledger": cmdRebuildLedger,
+
+		"email-setup":  cmdEmailSetup,
+		"holder-email": cmdHolderEmail,
+		"email-send":   cmdEmailSend,
+		"email-check":  cmdEmailCheck,
 	}
 	name := args[0]
 	if name == "help" || name == "-h" || name == "--help" {
@@ -102,6 +107,12 @@ Owner commands:
 
   encrypt-ledger  Encrypt a ledger made by an earlier version, with a new key file
   rebuild-ledger  Make a new ledger from k shares, if the ledger or its key is lost
+
+Check-ins by email (optional):
+  email-setup     Save your mail account's servers (never the password)
+  holder-email    Set the address a holder's check-ins go to
+  email-send      Email check-ins to holders who are due
+  email-check     Read the replies and verify the codes in them
 
 The ledger is encrypted. Commands that use it take its key file with -key,
 or from the SHARE_CHECKIN_KEY environment variable.
@@ -756,7 +767,10 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 			due = "now"
 		}
 		state := string(h.State)
-		if h.Pending {
+		switch {
+		case h.Emailed:
+			state += " (challenge emailed)"
+		case h.Pending:
 			state += " (challenge open)"
 		}
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\n", h.Index, h.Label, state, last, due)

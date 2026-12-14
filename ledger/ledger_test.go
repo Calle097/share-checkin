@@ -331,6 +331,37 @@ func TestRecordKit(t *testing.T) {
 	}
 }
 
+func TestEmailedChallenges(t *testing.T) {
+	l, shares, _ := fixture(t)
+	if err := l.MarkEmailed(1, "<m1@x>", t0); !errors.Is(err, ErrNoPending) {
+		t.Errorf("marking without a challenge: %v", err)
+	}
+	if _, err := l.IssueChallenge(1, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.MarkEmailed(1, "<m1@x>", t0); err != nil {
+		t.Fatal(err)
+	}
+	if st := l.Status(t0).Holders[0]; !st.Emailed || !st.Pending {
+		t.Errorf("status = %+v", st)
+	}
+	if l.ReplySeen(1, "<r1@x>") {
+		t.Error("an unread reply counted as seen")
+	}
+	l.MarkReplySeen(1, "<r1@x>", "no code found", t0)
+	if !l.ReplySeen(1, "<r1@x>") {
+		t.Error("a read reply was not remembered")
+	}
+	// A new challenge starts with a clean slate.
+	c2, _ := l.IssueChallenge(1, t0)
+	if l.ReplySeen(1, "<r1@x>") || l.Status(t0).Holders[0].Emailed {
+		t.Error("a new challenge kept the old one's email state")
+	}
+	if res, _ := l.Verify(1, answer(t, shares[0], c2), t0); res.Outcome != Verified {
+		t.Error("check-in after emailing failed")
+	}
+}
+
 func TestBundles(t *testing.T) {
 	l, _, _ := fixture(t)
 	l.RecordKit("aa", "a.sckit", 1, t0)
@@ -364,6 +395,9 @@ func TestAdvance(t *testing.T) {
 	l.RecordKit("aa", "a.sckit", 1, t0)
 	l.RecordKit("bb", "b.sckit", 1, t0)
 	oldLock, oldFP := l.LockKey, l.SecretCheck
+	l.Mail = &MailSettings{From: "o@example.com", SMTP: "s:587", IMAP: "i:993"}
+	l.Holders[0].Email = "one@example.org"
+	l.Holders[1].Email = "two@example.org"
 
 	// A fresh split for epoch 2, with holder 2 removed and one added.
 	secret := make([]byte, 32)
@@ -394,6 +428,10 @@ func TestAdvance(t *testing.T) {
 	}
 	if got := strings.Join(l.Labels(), ","); got != "Holder 1,Holder 3,Holder 4" {
 		t.Errorf("labels = %s", got)
+	}
+	if l.Mail == nil || l.Holders[0].Email != "one@example.org" || l.Holders[1].Email != "" {
+		t.Errorf("mail settings or continuing holder's address not carried over: %+v, %q, %q",
+			l.Mail, l.Holders[0].Email, l.Holders[1].Email)
 	}
 	if len(l.Retired) != 1 || l.Retired[0].Epoch != 1 || l.Retired[0].Reason != "lost USB stick" ||
 		strings.Join(l.Retired[0].Holders, ",") != "Holder 1,Holder 2,Holder 3" {
